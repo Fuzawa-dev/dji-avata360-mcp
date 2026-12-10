@@ -1,0 +1,114 @@
+"""Agent-facing preview images in DJI Studio's coordinate frame.
+
+Frames come from the LRF proxy (fast) when it exists, are levelled and heading-locked with the
+camera quaternions from the djmd metadata, so yaw/pitch read off these images are the numbers
+DJI Studio's 自由视角 uses (yaw 0 = aircraft heading at the start of the file, + = left).
+"""
+from __future__ import annotations
+
+import io
+import math
+
+import cv2
+import numpy as np
+from PIL import Image as PILImage, ImageDraw, ImageFont
+
+from . import media, projection as P, telemetry
+
+_FONT_CACHE: dict[int, ImageFont.ImageFont] = {}
+
+
+def font(size: int) -> ImageFont.ImageFont:
+    if size not in _FONT_CACHE:
+        for name in ("msyh.ttc", "segoeui.ttf", "arial.ttf"):
+            try:
+                _FONT_CACHE[size] = ImageFont.truetype(name, size)
+                break
+            except OSError:
+                continue
+        else:
+            _FONT_CACHE[size] = ImageFont.load_default()
+    return _FONT_CACHE[size]
+
+
+def world_equirect(path: str, t: float, width: int = 2048, boost: bool | None = None,
+                   prefer_proxy: bool = True) -> np.ndarray:
+    """Level, heading-locked equirect (RGB). Centre column = DJI yaw 0; DJI yaw +90 is a quarter to the left."""
+    lens = 960 if prefer_proxy and media.sidecar(path, ".LRF") else min(1920, max(960, width // 2))
+    raw = media.dual_fisheye_frame(path, t, prefer_proxy=prefer_proxy, lens=lens)
+    att = telemetry.Attitude.of(path)
+    maps = P.world_equirect_maps(att.cam_matrix(t), att.ref_heading, width, raw.shape[1], raw.shape[0])
+    eq = P.remap_dual(raw, maps)
+    if boost is None:
+        boost = (media.color_mode(media.sidecar(path, ".SRT")) or "").startswith("dlog")
+    return media.log_boost(eq) if boost else eq
+
+
+def to_jpeg(img: np.ndarray | PILImage.Image, quality: int = 82) -> bytes:
+    im = PILImage.fromarray(img) if isinstance(img, np.ndarray) else img
+    buf = io.BytesIO()
+    im.convert("RGB").save(buf, "JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def _label(draw: ImageDraw.ImageDraw, xy, text: str, size: int = 16) -> None:
+    f = font(size)
+    x, y = xy
+    box = draw.textbbox((x, y), text, font=f)
+    draw.rectangle((box[0] - 3, box[1] - 2, box[2] + 3, box[3] + 2), fill=(0, 0, 0))
+    draw.text((x, y), text, fill=(255, 235, 80), font=f)
+
+
+def annotate_equirect(eq: np.ndarray, title: str) -> PILImage.Image:
+    im = PILImage.fromarray(eq)
+    d = ImageDraw.Draw(im)
+    w, h = im.size
+    for yaw in (180, 135, 90, 45, 0, -45, -90, -135, -180):
+        x = int(P.equirect_x_for_yaw(yaw, w)) if abs(yaw) != 180 else (0 if yaw == 180 else w - 1)
+        major = yaw % 90 == 0
+        d.line((x, 0, x, h), fill=(255, 255, 0) if major else (200, 200, 200), width=2 if major else 1)
+        if major:
+            _label(d, (min(max(x + 3, 2), w - 52), h - 22), f"{yaw:+d}" if yaw else "0", 13)
+    for pitch in (60, 30, 0, -30, -60):
+        y = int((0.5 - pitch / 180) * h)
+        d.line((0, y, w, y), fill=(0, 255, 255) if pitch == 0 else (140, 140, 140), width=1)
+        _label(d, (2, y - 16 if pitch >= 0 else y + 2), f"{pitch:+d}" if pitch else "horizon", 12)
+    _label(d, (4, 4), title, 15)
+    return im
+
+
+def grid(images: list[PILImage.Image], cols: int, gap: int = 6) -> PILImage.Image:
+    w, h = images[0].size
+    rows = math.ceil(len(images) / cols)
+    out = PILImage.new("RGB", (cols * w + (cols - 1) * gap, rows * h + (rows - 1) * gap), (24, 24, 24))
+    for i, im in enumerate(images):
+        out.paste(im, ((i % cols) * (w + gap), (i // cols) * (h + gap)))
+    return out
+
+
+def panorama_sheet(path: str, times: list[float], tile_width: int = 1024) -> PILImage.Image:
+    tiles = []
+    for t in times:
+        eq = world_equirect(path, t, max(1024, tile_width))
+        eq = cv2.resize(eq, (tile_width, tile_width // 2), interpolation=cv2.INTER_AREA)
+        tiles.append(annotate_equirect(eq, f"t={t:.1f}s  (yaw +left / -right, pitch +up)"))
+    return grid(tiles, 1 if tile_width > 1100 else 2)
+
+
+def aspect_size(aspect: str, long_side: int) -> tuple[int, int]:
+    a, b = (float(x) for x in aspect.replace("/", ":").split(":"))
+    if a >= b:
+        return long_side, int(round(long_side * b / a / 2) * 2)
+    return int(round(long_side * a / b / 2) * 2), long_side
+
+
+def view_tile(path: str, t: float, view: P.View, aspect: str = "16:9", long_side: int = 640,
+              title: str | None = None, eq: np.ndarray | None = None) -> PILImage.Image:
+    w, h = aspect_size(aspect, long_side)
+    if eq is None:
+        eq = world_equirect(path, t, 2048)
+    img = P.render_view(eq, view, w, h)
+    im = PILImage.fromarray(img)
+    d = ImageDraw.Draw(im)
+    _label(d, (4, 4), title or f"t={t:.2f}s yaw {view.yaw:.0f} pitch {view.pitch:.0f} fov {view.fov:.0f}", 13)
+    return im
