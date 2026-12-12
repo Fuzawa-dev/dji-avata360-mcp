@@ -27,6 +27,31 @@ When you fly past something that **stays put**, such as a lighthouse, a rock or 
 
 This does not work for moving people or cars. If the drone was hovering or the footage has no GPS data, the camera only glides between the marked positions.
 
+### Shot styles
+
+When following a subject, pick how to frame it; angles and field of view come from the flight path:
+
+| Style | What it does |
+|---|---|
+| `center` | Subject stays dead centre (default) |
+| `flyby` | Subject off to one side on the approach, leaving room ahead; the view widens at the closest pass, then looks back |
+| `reveal` | Starts looking down at the ground or water ahead, then turns up onto the subject |
+| `orbit` | Subject held slightly off centre while circling it |
+
+Add `bank` to lean the horizon into turns like an FPV drone. Horizontal and vertical frames have their own turning limits, and you get a warning when a shot turns faster than is comfortable.
+
+### Finding moments
+
+`find_moments` reads the flight data and finds stretches worth cutting: close passes of a subject, orbits, hard turns, dives, climbs, low fast runs and hovers. Each comes with in/out points, numbers and a suggested way to frame it, plus a top-down map of the flight. Tell it where the subject is to find the passes and orbits around it.
+
+### Camera transitions
+
+Between two clips, add a transition made only of camera movement. DJI Studio still makes a hard cut, but it reads as one move:
+
+- `whip`: a fast pan across the cut
+- `planet`: dive into a tiny planet, and out of one in the next clip
+- `roll`: roll over to upside down, and on round to level in the next clip
+
 ## Requirements
 
 - Windows with DJI Studio installed, **with its interface set to Simplified Chinese**
@@ -70,11 +95,12 @@ Update with `uv tool upgrade dji-avata360-mcp`, remove with `uv tool uninstall d
 | `panorama_sheet` | Panoramas with an angle grid, for finding subjects |
 | `preview_views` | Preview the picture at given angles |
 | `preview_path` | Preview a camera move or a shot that follows a subject |
+| `find_moments` | Find moments worth cutting from the flight data |
 | `render_draft` | Render a quick draft with ffmpeg |
 | `dji_list_projects` | List DJI Studio projects |
 | `dji_read_project` | Read a project's timeline and keyframes |
 | `dji_new_project` | Create a project |
-| `dji_write_timeline` | Write the timeline: clips, keyframes, subject following, LUT, aspect ratio |
+| `dji_write_timeline` | Write the timeline: clips, keyframes, subject following, shot styles, transitions, LUT, aspect ratio |
 | `dji_open_project` / `dji_close_project` | Open or close a project |
 | `dji_export` | Export a normal or 360° video |
 | `dji_export_status` | Check export progress |
@@ -84,7 +110,8 @@ Update with `uv tool upgrade dji-avata360-mcp`, remove with `uv tool uninstall d
 
 - **Keep the mouse pointer off the DJI Studio window while the agent works**, or background clicks may fail. The window can be covered or minimized.
 - `dji_write_timeline` **replaces the project's main video track**. The old draft is first backed up to `%LOCALAPPDATA%\dji-avata360-mcp\backups`.
-- Shots are joined with hard cuts. Add music, titles and transitions in DJI Studio.
+- Transitions are camera moves; the cut itself is still a hard cut. Add music, titles and DJI Studio's own transition effects in DJI Studio.
+- Heights in found moments are relative to the takeoff point, not to the ground or water below.
 - Previews and drafts use DJI Studio's own D-Log M LUT, so their color is close to the final video. Their stitching is approximate.
 - DJI Studio remembers the export settings the agent picks and uses them as the new defaults.
 

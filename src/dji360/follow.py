@@ -1,22 +1,23 @@
-"""Keep a fixed subject (a lighthouse, a rock, a house) framed while the aircraft flies past it.
+"""Where a fixed subject (a lighthouse, a rock, a house) is, seen from the aircraft, through a clip.
 
 Given the subject's yaw/pitch at three or more moments, find where it stands from the recorded GPS track, then
 aim at it for the whole clip. The compass zero of the camera's attitude data is arbitrary, so it is solved for
 along with the position. The small error left over at each sighting is spread over the time around it, so the
 view passes exactly through every sighting. When the flight path does not pin the subject down (hovering, no
 GPS, only two sightings, a moving subject), the view glides from sighting to sighting instead.
+
+How the camera frames the subject is up to shots.py.
 """
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from . import projection as P, telemetry
 
 STEP = 0.2  # seconds between samples of the path
-FAST = 45.0  # degrees per second that start to look hectic
 
 
 @dataclass
@@ -85,8 +86,29 @@ def _locate(flight: telemetry.FlightPath, ref: float, sights: list[Sighting]) ->
     return x[0], x[1], float(np.average(up, weights=1 / dist ** 2)), x[2], rms
 
 
-def aim(path: str, start: float, end: float, sights: list[Sighting]) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
-    """Times (seconds into the file), yaw and pitch that keep the subject centred, and a report."""
+@dataclass
+class Track:
+    """The subject's direction (DJI yaw/pitch) at times t (seconds into the file), and, when the flight path
+    could be used, the geometry around it."""
+    t: np.ndarray
+    yaw: np.ndarray
+    pitch: np.ndarray
+    distance: np.ndarray | None = None  # metres, straight line
+    ground: np.ndarray | None = None  # metres, horizontal
+    course: np.ndarray | None = None  # DJI yaw of the direction of travel
+    speed: np.ndarray | None = None  # m/s, horizontal
+    turn: np.ndarray | None = None  # rad/s, + = turning left
+    report: dict = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+
+
+def _smooth(x: np.ndarray, sigma: float, step: float) -> np.ndarray:
+    r = max(1, int(3 * sigma / step))
+    k = np.exp(-0.5 * (np.arange(-r, r + 1) * step / sigma) ** 2)
+    return np.convolve(np.pad(x, r, mode="edge"), k / k.sum(), "valid")
+
+
+def aim(path: str, start: float, end: float, sights: list[Sighting]) -> Track:
     sights = sorted(sights, key=lambda s: s.t)
     ts = np.array([s.t for s in sights])
     if np.any(np.diff(ts) < 0.05):
@@ -95,9 +117,7 @@ def aim(path: str, start: float, end: float, sights: list[Sighting]) -> tuple[np
     t = np.linspace(start, end, n)
     seen_yaw = np.degrees(np.unwrap(np.radians([s.yaw for s in sights])))
     seen_pitch = np.array([s.pitch for s in sights])
-    yaw, pitch = P.glide(ts, seen_yaw, t), P.glide(ts, seen_pitch, t)
-    report: dict = {"method": "between sightings"}
-    warnings = []
+    track = Track(t, P.glide(ts, seen_yaw, t), P.glide(ts, seen_pitch, t), report={"method": "between sightings"})
 
     att, flight = telemetry.Attitude.of(path), telemetry.FlightPath.of(path)
     found = _locate(flight, att.ref_heading, sights) if flight else None
@@ -120,39 +140,27 @@ def aim(path: str, start: float, end: float, sights: list[Sighting]) -> tuple[np
         yaw_m = np.interp(t, fine, fy) + P.glide(ts, fix_yaw, t)
         pitch_m = np.interp(t, fine, fp) + P.glide(ts, fix_pitch, t)
         inside = (t >= ts[0]) & (t <= ts[-1])
-        if not inside.any() or np.abs(_wrap(yaw_m - yaw)[inside]).max() < 60:
-            dist = model(t)[2]
-            yaw, pitch = yaw_m, pitch_m
-            report = {"method": "flight path", "fit_error_deg": round(rms, 1),
-                      "distance_m": [round(float(dist.min())), round(float(dist.max()))]}
+        if not inside.any() or np.abs(_wrap(yaw_m - track.yaw)[inside]).max() < 60:
+            pos = flight.at(t)
+            ground = model(t)[2]
+            v = np.gradient(pos[:, :2], t, axis=0)
+            speed = np.hypot(v[:, 0], v[:, 1])
+            course = np.degrees(np.unwrap(np.arctan2(_smooth(v[:, 1], 0.4, STEP), _smooth(v[:, 0], 0.4, STEP))))
+            course = att.ref_heading + psi - course
+            turn = _smooth(np.gradient(np.radians(course), t), 0.5, STEP) * np.clip((speed - 2) / 2, 0, 1)
+            track = Track(t, yaw_m, pitch_m, np.hypot(ground, up - pos[:, 2]), ground, course, speed, turn,
+                          {"method": "flight path", "fit_error_deg": round(rms, 1),
+                           "distance_m": [round(float(ground.min())), round(float(ground.max()))]})
         else:
-            warnings.append("the sightings and the flight path disagree; add sightings in between")
-    if report["method"] == "flight path":
+            track.warnings.append("the sightings and the flight path disagree; add sightings in between")
+    if track.distance is not None:
         if start < ts[0] - 3 or end > ts[-1] + 3:
-            warnings.append(f"the subject's direction outside {ts[0]:.1f}-{ts[-1]:.1f}s is an estimate; add a sighting "
-                            "near the start and the end of the clip")
+            track.warnings.append(f"the subject's direction outside {ts[0]:.1f}-{ts[-1]:.1f}s is an estimate; add a "
+                                  "sighting near the start and the end of the clip")
     else:
         if start < ts[0] - 1 or end > ts[-1] + 1:
-            warnings.append(f"outside {ts[0]:.1f}-{ts[-1]:.1f}s the view stays on the first or last sighting")
+            track.warnings.append(f"outside {ts[0]:.1f}-{ts[-1]:.1f}s the view stays on the first or last sighting")
         if len(sights) < 3:
-            warnings.append("give three or more sightings so that the flight path can be used")
-    pitch = np.clip(pitch, -90, 90)
-    speed = np.hypot(np.gradient(yaw, t) * np.cos(np.radians(pitch)), np.gradient(pitch, t))
-    report["max_turn_deg_per_s"] = round(float(speed.max()), 1)
-    if speed.max() > FAST:
-        warnings.append(f"the camera turns {speed.max():.0f} deg/s near t={t[speed.argmax()]:.1f}s, which looks hectic")
-    if warnings:
-        report["warnings"] = warnings
-    return t, yaw, pitch, report
-
-
-def keyframes(path: str, start: float, end: float, sights: list[Sighting], fov: float = 60.0,
-              fov_end: float | None = None, distortion: float = 1.0, roll: float = 0.0, yaw_offset: float = 0.0,
-              pitch_offset: float = 0.0) -> tuple[list[P.Keyframe], dict]:
-    """Constant-speed keyframes (t from `start`) that hold the subject in frame."""
-    t, yaw, pitch, report = aim(path, start, end, sights)
-    x = (t - start) / max(1e-9, end - start)
-    zoom = fov + ((fov if fov_end is None else fov_end) - fov) * x * x * (3 - 2 * x)
-    yaw = yaw - 360 * round((yaw[0] + yaw_offset) / 360) + yaw_offset
-    return P.linear_keyframes(t - start, yaw, np.clip(pitch + pitch_offset, -90, 90),
-                              np.full_like(t, roll), zoom, np.full_like(t, distortion)), report
+            track.warnings.append("give three or more sightings so that the flight path can be used")
+    track.pitch = np.clip(track.pitch, -90, 90)
+    return track

@@ -7,11 +7,12 @@ import sys
 from importlib.metadata import version
 from typing import Any
 
+import numpy as np
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from . import draft, gui, install, media, previews, projection as P, render as R
-from .specs import Clip, Follow, Keyframe, View
+from . import draft, follow, gui, install, media, moments, previews, projection as P, render as R, telemetry
+from .specs import Clip, Follow, Keyframe, Sighting, View, sequence
 
 INSTRUCTIONS = """\
 Edit DJI Avata 360 (.OSV) 360° footage. DJI Studio renders the final video; this server lets you see the
@@ -27,15 +28,20 @@ for a move with more than two keyframes set smooth=true on the clip.
 
 Typical flow:
  1. list_footage -> panorama_sheet (find subjects: read their yaw/pitch off the labelled grid)
+    -> find_moments for the stretches worth cutting (passes, orbits, turns, dives, low fast runs)
  2. preview_views / preview_path to check framing and moves (these match DJI Studio's render)
     To hold a fixed subject (lighthouse, rock, house) in frame while the aircraft flies past it, do not guess
-    keyframes: note its yaw/pitch at 3 or more moments and pass them as `follow`.
+    keyframes: note its yaw/pitch at 3 or more moments and pass them as `follow`, with a style:
+    flyby (room ahead, wider at the pass, then a look back), reveal (look down along the flight path, then up
+    onto the subject), orbit or center; bank leans the horizon into turns. Pass the output's aspect to
+    preview_path: the framing and comfort limits depend on it.
  3. dji_new_project -> dji_write_timeline -> dji_read_project. Only change one of the user's existing projects
     when they ask for it; that project must be closed in DJI Studio first (dji_close_project).
  4. dji_export to render with DJI Studio, or render_draft for a quick ffmpeg draft.
 Between keyframes the camera takes the short way round; add keyframes in between for longer turns.
 DJI Studio is driven in the background. If a step reports that the mouse pointer rests on its window, ask
-the user to move it. dji_write_timeline makes hard cuts; music, titles and transitions are added in DJI Studio.
+the user to move it. A clip's `transition` (whip, planet, roll) moves the camera across the cut to the next
+clip; the cut itself stays hard. Music, titles and DJI Studio's own transition effects are added in DJI Studio.
 Previews of D-Log M footage use DJI Studio's own LUT; only the stitching is approximate.
 """
 
@@ -101,6 +107,24 @@ def panorama_sheet(file: str, times: list[float] | None = None, count: int = 4,
 
 
 @tool
+def find_moments(file: str, sightings: list[Sighting] | None = None, count: int = 8) -> list:
+    """Stretches of a flight worth cutting, found from the recorded flight path: close passes of a subject, orbits,
+    hard turns, dives, climbs, low fast runs and hovers, each with in/out points (seconds into the file), numbers
+    and a suggested way to frame it, plus a top-down map of the flight.
+
+    Give 3 or more `sightings` of a fixed subject (as for follow) to find the passes and orbits around it.
+    Heights are relative to the takeoff point, not to the ground or water below. Check each moment with
+    preview_path before using it.
+    """
+    s = [follow.Sighting(x.t, x.yaw, x.pitch) for x in sightings] if sightings else None
+    result = moments.find(file, s, max(1, min(20, count)))
+    flight = telemetry.FlightPath.of(file)
+    im = moments.draw(result, flight.t)
+    result.pop("_draw")
+    return [_json(result), _img(im)]
+
+
+@tool
 def preview_views(file: str, views: list[View], aspect: str = "16:9") -> list:
     """Render DJI-style reframed views.
 
@@ -125,8 +149,9 @@ def preview_path(file: str, source_in: float, source_out: float, keyframes: list
     Give keyframes, or `follow` to hold a fixed subject in frame: the red cross marks where it is expected. If it
     drifts off, add or correct a sighting near that time.
     """
-    kfs, report = Clip(file=file, in_=source_in, out=source_out, keyframes=keyframes or [], follow=follow,
-                       smooth=smooth).path()
+    clip = Clip(file=file, in_=source_in, out=source_out, keyframes=keyframes or [], follow=follow, smooth=smooth)
+    shot = clip.shot(aspect)
+    kfs, report = (shot.keyframes, shot.report) if shot else clip.path(aspect)
     count = max(2, min(16, count))
     tiles = []
     for i in range(count):
@@ -134,8 +159,9 @@ def preview_path(file: str, source_in: float, source_out: float, keyframes: list
         v = P.view_at(kfs, tr)
         tile = previews.view_tile(file, source_in + tr, v, aspect, 560,
                                   f"+{tr:.1f}s yaw {v.yaw:.0f} pitch {v.pitch:.0f} fov {v.fov:.0f}")
-        if follow:
-            previews.cross(tile, v, v.yaw - follow.yaw_offset, v.pitch - follow.pitch_offset)
+        if shot:
+            st, sy, sp = shot.subject
+            previews.cross(tile, v, float(np.interp(tr, st, sy)), float(np.interp(tr, st, sp)))
         tiles.append(tile)
     portrait = aspect.replace("/", ":").split(":")
     cols = 4 if float(portrait[0]) >= float(portrait[1]) else 8
@@ -153,8 +179,10 @@ def render_draft(clips: list[Clip], output: str, aspect: str = "16:9", long_side
     Takes the same clips as dji_write_timeline. use_proxy=True renders from the low-res .LRF (fast, soft).
     An existing file is only replaced with overwrite=True. For the final video use dji_export.
     """
-    rc = [R.RenderClip(c.file, c.in_, c.out, c.path()[0]) for c in clips]
-    return _json(R.render(rc, output, aspect, long_side, use_proxy=use_proxy, overwrite=overwrite))
+    paths, _, notes = sequence(clips, aspect)
+    rc = [R.RenderClip(c.file, c.in_, c.out, kfs) for c, kfs in zip(clips, paths)]
+    result = R.render(rc, output, aspect, long_side, use_proxy=use_proxy, overwrite=overwrite)
+    return _json({**result, **({"notes": notes} if notes else {})})
 
 
 # ---------------------------------------------------------------- DJI Studio projects (files)
@@ -182,16 +210,20 @@ def dji_write_timeline(project_id: int, clips: list[Clip], ratio: str | None = N
     ratio: "16:9", "9:16", "1:1"... (None keeps the project's). Other tracks (music etc.) are kept.
     The project must not be open in DJI Studio. The previous draft is backed up first.
     """
-    specs, reports = [], {}
-    for i, c in enumerate(clips):
-        kfs, report = c.path()
-        specs.append(draft.ClipSpec(c.file, c.in_, c.out, [{"t": k.t, "ease": k.ease, **k.view.as_dict()} for k in kfs],
-                                    c.stabilize, c.horizon_correct, c.dlogm_lut))
-        if report:
-            reports[i] = report
+    if ratio:
+        aspect = ratio
+    else:
+        r = draft.summarize(draft.load(project_id)[1]).get("ratio") or [16, 9]
+        aspect = f"{r[0]}:{r[1]}"
+    paths, reports, notes = sequence(clips, aspect)
+    specs = [draft.ClipSpec(c.file, c.in_, c.out, [{"t": k.t, "ease": k.ease, **k.view.as_dict()} for k in kfs],
+                            c.stabilize, c.horizon_correct, c.dlogm_lut) for c, kfs in zip(clips, paths)]
     result = draft.write_timeline(project_id, specs, ratio, dry_run=dry_run)
-    for i, report in reports.items():
-        result["clips"][i]["follow"] = report
+    for i, report in enumerate(reports):
+        if report:
+            result["clips"][i]["follow"] = report
+    if notes:
+        result["notes"] = notes
     return _json(result)
 
 

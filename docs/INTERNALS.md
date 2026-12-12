@@ -46,6 +46,41 @@ The remaining error at each sighting is interpolated over time, so the path pass
 
 On a 38-second flyby at 50-110 m, three sightings spread over the clip kept the subject within 2-4 degrees of the center. Sightings bunched together in the middle were off by up to 30 degrees at the ends.
 
+## Shot styles
+
+A style moves the subject's place in the frame instead of the camera directly. A point `x` of the frame's half-width off centre is at `atan(r) + asin(d * r / sqrt(1 + r^2))` degrees from the view's centre, with `r = x * aspect * tan(fov / 2)` and `d` the distortion; that is the inverse of the projection above along the horizontal centre line.
+
+- `flyby`: the closest pass `t0` and its time scale `T = miss distance / speed` come from the flight path. The subject sits 15% of the frame's width off centre (9% in portrait) on its own side, leaving room towards the flight path, drifting to 20% (13%) as the pass nears, then eases back to the centre by `t0 + 0.8 T` so the camera looks back. Without the look-back the turn coasts to a stop and the subject slides out.
+- Field of view widens as the subject comes closer: `tan(fov / 2) = tan(fov0 / 2) * (d0 / d)^k` with `k = 0.4` for flyby and reveal, capped at 95 degrees (or the starting fov, if wider) and 150 at most.
+- The framed path is then smoothed: the yaw is repeatedly blurred (0.5 s) and clamped to within 8% of the frame's width of where the subject should be, which keeps it in frame and removes most of the jitter.
+- `reveal`: starts at pitch -55 along the direction of flight and blends into the flyby framing with a smoothstep, at 85% of the comfortable turning speed, finishing half a time scale before the closest pass.
+- `orbit`: a constant small lead (6% / 4%), no zoom.
+- `bank`: `roll = 0.75 * atan(speed * turn rate / g)`, capped at 25 degrees (15 in portrait), faded out below 3 m/s and smoothed over 0.35 s.
+
+Comfortable turning speeds, in degrees per second for yaw / pitch / roll: 35 / 30 / 22 for a horizontal frame and 24 / 30 / 16 for a vertical one, which crosses its narrower width sooner. Faster shots get a warning.
+
+## Transitions
+
+Transitions only change the camera's path near the cut, sampled at 30 Hz and written as constant-speed keyframes:
+
+- `whip` (0.4 s each side): extra yaw `sgn * 200 * d * (u^3 - u^4 / 2)` speeds the turn up to 200 deg/s at the cut, along the direction the camera already turns; the next clip starts at the same speed and slows down.
+- `planet` (1 s): blends to pitch -90, fov 130, distortion 1 with a smoothstep and spins at up to 90 deg/s, then out of it in the next clip.
+- `roll` (0.8 s): rolls to +-180 at the cut and on from -+180 to level, so both sides of the cut are upside down and turning the same way.
+
+DJI Studio 1.2 renders fov up to 170 like the previews. At fov 180 it fills the frame with blue, and 200 behaves like a smaller planet, so fov is capped at 170 in the tools; automatic widening stops at 150.
+
+## Finding moments
+
+From the 10 Hz flight path: horizontal speed, vertical speed (smoothed 0.4 s), course and turn rate (0.5 s). Candidates:
+
+- pass: a local minimum of distance to the subject (within 3 s either side), at over 3 m/s and under 300 m
+- turn / orbit: turning over 0.15 rad/s for 2 s or more and through 60 degrees or more; an orbit when the turn's centre is near the subject
+- dive / climb: sinking faster than 2 m/s for 1 s, or climbing faster than 2 m/s for 1.5 s
+- low fast: in the lowest 30% of the flight's heights and the fastest 30% of its speeds for 2 s or more
+- hover: almost still for 3 s or more, away from takeoff and landing
+
+Short gaps are bridged, overlapping candidates keep the higher score, and the best `count` are returned in time order.
+
 ## Driving the window
 
 - Screenshots come from `PrintWindow`, clicks from `PostMessage`, structure from UI Automation and text from Windows OCR. The mouse, the keyboard and the focused window are left alone.

@@ -27,6 +27,31 @@ Agent 会：
 
 不适合拍移动的人和车。无人机悬停不动，或素材里没有 GPS 数据时，镜头只会在你标记的几个位置之间平滑过渡。
 
+### 镜头风格
+
+锁定主体时可以选一种拍法，镜头会根据飞行轨迹自己算角度和视野：
+
+| 风格 | 效果 |
+|---|---|
+| `center` | 主体一直在画面正中（默认） |
+| `flyby` 飞越 | 接近时主体偏向一侧，给飞行方向留出空间；最近点视野自动变宽，飞过后回头看它 |
+| `reveal` 揭示 | 开头俯视前方的地面或海面，再抬头转向主体 |
+| `orbit` 环绕 | 绕飞时主体稍稍偏离中心，画面更稳 |
+
+还可以加 `bank`，让地平线像 FPV 穿越机一样随转弯倾斜。横版和竖版用不同的转速上限，超出舒适范围时会提示。
+
+### 找精彩片段
+
+`find_moments` 只看飞行数据，就能找出值得剪的段落：贴近主体飞过、绕飞、急转弯、俯冲、拉升、低空高速和悬停。每段都给出入点、出点、关键数字和建议的拍法，并画一张俯视航线图。告诉它主体在哪，还能找出飞过和绕飞主体的片段。
+
+### 镜头转场
+
+相邻两段之间可以加三种只靠镜头运动完成的转场，DJI Studio 照常硬切，看起来却是连贯的：
+
+- `whip` 甩镜：切点前后镜头快速横甩
+- `planet` 小行星：前一段俯冲成小行星，后一段从小行星展开
+- `roll` 翻滚：前一段翻转到倒置，后一段接着转回水平
+
 ## 需要什么
 
 - Windows，已装 DJI Studio，**界面语言为简体中文**
@@ -70,11 +95,12 @@ claude mcp add --scope user dji-avata360 -- dji-avata360-mcp
 | `panorama_sheet` | 带角度网格的全景图，用来找拍摄对象 |
 | `preview_views` | 预览指定角度的画面 |
 | `preview_path` | 预览一段运镜或锁定主体的镜头 |
+| `find_moments` | 从飞行数据里找精彩片段 |
 | `render_draft` | 用 ffmpeg 快速渲染小样 |
 | `dji_list_projects` | 列出 DJI Studio 的项目 |
 | `dji_read_project` | 读取项目的时间线和关键帧 |
 | `dji_new_project` | 新建项目 |
-| `dji_write_timeline` | 写入时间线：多段剪辑、关键帧、锁定主体、LUT、画幅 |
+| `dji_write_timeline` | 写入时间线：多段剪辑、关键帧、锁定主体、镜头风格、转场、LUT、画幅 |
 | `dji_open_project` / `dji_close_project` | 打开、关闭项目 |
 | `dji_export` | 导出普通视频或 360° 全景视频 |
 | `dji_export_status` | 查看导出进度 |
@@ -84,7 +110,8 @@ claude mcp add --scope user dji-avata360 -- dji-avata360-mcp
 
 - **操作期间别把鼠标停在 DJI Studio 窗口上**，否则后台点击可能失效。窗口被挡住或最小化都没关系。
 - `dji_write_timeline` 会**替换项目的主视频轨**。每次写入前会自动备份到 `%LOCALAPPDATA%\dji-avata360-mcp\backups`。
-- 镜头之间只能硬切，音乐、字幕和转场要在 DJI Studio 里加。
+- 转场只靠镜头运动，切点本身仍是硬切。音乐、字幕和 DJI Studio 自带的转场效果要在 DJI Studio 里加。
+- 找精彩片段时的高度是相对起飞点的，不是离地或离海面的高度。
 - 预览和小样的颜色用的是 DJI Studio 自带的还原 LUT，和成片很接近；拼接是近似的，以导出的为准。
 - Agent 选的导出设置会被 DJI Studio 记住，成为下次的默认值。
 

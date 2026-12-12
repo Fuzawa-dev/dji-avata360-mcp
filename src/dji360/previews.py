@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import math
+import os
 
 import cv2
 import numpy as np
@@ -20,9 +21,11 @@ _FONT_CACHE: dict[int, ImageFont.ImageFont] = {}
 
 def font(size: int) -> ImageFont.ImageFont:
     if size not in _FONT_CACHE:
+        fonts = os.path.join(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "C:/Windows", "Fonts")
         for name in ("msyh.ttc", "segoeui.ttf", "arial.ttf"):
-            try:
-                _FONT_CACHE[size] = ImageFont.truetype(name, size)
+            try:  # by full path too: an MCP client may start the server without WINDIR, where Pillow looks
+                _FONT_CACHE[size] = ImageFont.truetype(os.path.join(fonts, name), size) \
+                    if os.path.exists(os.path.join(fonts, name)) else ImageFont.truetype(name, size)
                 break
             except OSError:
                 continue
