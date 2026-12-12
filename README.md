@@ -21,6 +21,12 @@ Agent 会：
 3. 在 DJI Studio 里新建项目，写入多段剪辑、运镜关键帧和 D-Log M 还原 LUT
 4. 后台操作 DJI Studio 导出，不抢你的鼠标键盘
 
+### 锁定主体
+
+绕着灯塔、礁石、房子这类**不会动的**东西飞的时候，Agent 只要在三个以上的时刻认出它在哪，就能结合飞行数据算出它的位置，让镜头全程对准它。跟 Agent 说“全程锁定灯塔”就行。
+
+不适合拍移动的人和车。无人机悬停不动，或素材里没有 GPS 数据时，镜头只会在你标记的几个位置之间平滑过渡。
+
 ## 需要什么
 
 - Windows，已装 DJI Studio，**界面语言为简体中文**
@@ -63,12 +69,12 @@ claude mcp add --scope user dji-avata360 -- dji-avata360-mcp
 | `list_footage` | 列出文件夹里的 OSV 素材 |
 | `panorama_sheet` | 带角度网格的全景图，用来找拍摄对象 |
 | `preview_views` | 预览指定角度的画面 |
-| `preview_path` | 预览一段运镜 |
+| `preview_path` | 预览一段运镜或锁定主体的镜头 |
 | `render_draft` | 用 ffmpeg 快速渲染小样 |
 | `dji_list_projects` | 列出 DJI Studio 的项目 |
 | `dji_read_project` | 读取项目的时间线和关键帧 |
 | `dji_new_project` | 新建项目 |
-| `dji_write_timeline` | 写入时间线：多段剪辑、关键帧、LUT、画幅 |
+| `dji_write_timeline` | 写入时间线：多段剪辑、关键帧、锁定主体、LUT、画幅 |
 | `dji_open_project` / `dji_close_project` | 打开、关闭项目 |
 | `dji_export` | 导出普通视频或 360° 全景视频 |
 | `dji_export_status` | 查看导出进度 |
@@ -79,7 +85,7 @@ claude mcp add --scope user dji-avata360 -- dji-avata360-mcp
 - **操作期间别把鼠标停在 DJI Studio 窗口上**，否则后台点击可能失效。窗口被挡住或最小化都没关系。
 - `dji_write_timeline` 会**替换项目的主视频轨**。每次写入前会自动备份到 `%LOCALAPPDATA%\dji-avata360-mcp\backups`。
 - 镜头之间只能硬切，音乐、字幕和转场要在 DJI Studio 里加。
-- 预览和小样的颜色、拼接都是近似的，以 DJI Studio 导出的为准。
+- 预览和小样的颜色用的是 DJI Studio 自带的还原 LUT，和成片很接近；拼接是近似的，以导出的为准。
 - Agent 选的导出设置会被 DJI Studio 记住，成为下次的默认值。
 
 ### 恢复备份
@@ -88,7 +94,7 @@ claude mcp add --scope user dji-avata360 -- dji-avata360-mcp
 
 ## 测试情况
 
-作者只在一台电脑上测过：Windows 10、DJI Studio 1.0.0.30440、4K 屏 250% 缩放、Avata 360 的 D-Log M 素材。以下情况还没测：
+作者只在一台电脑上测过：Windows 10、DJI Studio 1.0.0.30440 和 1.2.46.36626、4K 屏 250% 缩放、Avata 360 的 D-Log M 素材。以下情况还没测：
 
 - 其他屏幕缩放、窗口大小和 Windows 版本
 - DJI Studio 没开时自动启动

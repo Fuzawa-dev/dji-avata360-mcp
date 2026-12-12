@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-import cv2
 import numpy as np
 
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
@@ -119,24 +118,6 @@ def list_osv(folder: str, recursive: bool = False) -> list[OsvInfo]:
     it = root.rglob("*") if recursive else root.iterdir()
     files = sorted(p for p in it if p.suffix.lower() == ".osv")
     return [probe(str(p)) for p in files]
-
-
-def log_levels(img: np.ndarray) -> tuple[float, float]:
-    """Black and white point of a D-Log M frame (0..255), for log_boost."""
-    small = img[::4, ::4]
-    return float(np.percentile(small, 1)), float(np.percentile(small, 99.5))
-
-
-def log_boost(img: np.ndarray, levels: tuple[float, float] | None = None) -> np.ndarray:
-    """Rough D-Log M -> display look for previews only (not a colour-accurate LUT).
-
-    Pass fixed `levels` for video: levels taken per frame would flicker.
-    """
-    lo, hi = levels or log_levels(img)
-    x = np.clip((np.arange(256) - lo) / max(1.0, hi - lo), 0, 1) ** 0.8  # stretch, then lift the shadows
-    img = cv2.LUT(img, (x * 255 + 0.5).astype(np.uint8))
-    saturate = 1.35 * np.eye(3) - 0.35 / 3
-    return cv2.transform(img, saturate)
 
 
 def dual_fisheye_frame(path: str, t: float, prefer_proxy: bool = True, lens: int = 960) -> np.ndarray:

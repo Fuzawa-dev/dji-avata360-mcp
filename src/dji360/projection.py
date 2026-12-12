@@ -13,8 +13,9 @@ DJI's projection is the "general perspective" family r = sin(t) / (cos(t) + d).
 Verified against DJI Studio's 画面缩放 readout (horizontal angle of a 16:9 frame):
 fov 59.4 / d 1 -> 181.5 deg, fov 80 / d 1 -> 224.7 deg.
 
-Keyframe easing e=3 (DJI's default) is smoothstep 3t^2 - 2t^3, verified against
-DJI's on-screen interpolated values.
+Keyframe easing codes, measured on DJI Studio exports: 0 holds the view until the next keyframe,
+1 is constant speed, 2 is halfway between 1 and 3, 3 is smoothstep 3t^2 - 2t^3 (DJI's default,
+it stops at every keyframe), 4 accelerates (t^2).
 """
 from __future__ import annotations
 
@@ -23,6 +24,9 @@ from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
+
+
+LINEAR = 1  # DJI easing code for constant speed
 
 
 @dataclass
@@ -46,9 +50,10 @@ class Keyframe:
 
 def ease_value(e: int, x: float) -> float:
     x = min(1.0, max(0.0, x))
-    if e == 3:
-        return x * x * (3 - 2 * x)
-    return x  # other DJI easing codes are not mapped yet; treated as linear
+    smooth = x * x * (3 - 2 * x)
+    if x < 1 and e == 0:
+        return 0.0
+    return {2: (x + smooth) / 2, 3: smooth, 4: x * x}.get(e, x)  # higher codes are not mapped; treated as linear
 
 
 def view_at(keyframes: list[Keyframe], t: float) -> View:
@@ -68,6 +73,69 @@ def view_at(keyframes: list[Keyframe], t: float) -> View:
             return View(*(getattr(va, f) + (getattr(vb, f) - getattr(va, f)) * w
                           for f in ("yaw", "pitch", "roll", "fov", "distortion")))
     return ks[-1].view
+
+
+def glide(x: np.ndarray, y: np.ndarray, at: np.ndarray, flat_ends: bool = False) -> np.ndarray:
+    """Smooth curve through the points that never overshoots (monotone cubic); constant outside them."""
+    x, y, at = (np.asarray(a, float) for a in (x, y, at))
+    if len(x) == 1:
+        return np.full_like(at, y[0])
+    h, d = np.diff(x), np.diff(y) / np.diff(x)
+    m = np.zeros_like(y)
+    if len(x) > 2:
+        same = d[:-1] * d[1:] > 0
+        w1, w2 = 2 * h[1:] + h[:-1], h[1:] + 2 * h[:-1]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            m[1:-1] = np.where(same, (w1 + w2) / (w1 / d[:-1] + w2 / d[1:]), 0.0)
+    if not flat_ends:
+        m[0], m[-1] = d[0], d[-1]
+    q = np.clip(at, x[0], x[-1])
+    i = np.clip(np.searchsorted(x, q, side="right") - 1, 0, len(h) - 1)
+    s = (q - x[i]) / h[i]
+    return ((1 + 2 * s) * (1 - s) ** 2 * y[i] + s * (1 - s) ** 2 * h[i] * m[i]
+            + s * s * (3 - 2 * s) * y[i + 1] + s * s * (s - 1) * h[i] * m[i + 1])
+
+
+def linear_keyframes(t, yaw, pitch, roll, fov, distortion, tolerance: float = 0.05) -> list[Keyframe]:
+    """As few constant-speed keyframes as keep within `tolerance` degrees of a sampled path."""
+    t = np.asarray(t, float)
+    path = np.column_stack([yaw, pitch, roll, fov, np.asarray(distortion, float) * 50])
+    keep, todo = {0, len(t) - 1}, [(0, len(t) - 1)]
+    while todo:
+        a, b = todo.pop()
+        if b - a < 2:
+            continue
+        w = ((t[a + 1:b] - t[a]) / (t[b] - t[a]))[:, None]
+        off = np.abs(path[a + 1:b] - (path[a] + (path[b] - path[a]) * w)).max(axis=1)
+        if off.max() > tolerance:
+            c = a + 1 + int(off.argmax())
+            keep.add(c)
+            todo += [(a, c), (c, b)]
+    return [Keyframe(round(float(t[i]), 4), View(*(round(float(v[i]), 3) for v in (yaw, pitch, roll, fov)),
+                                                 round(float(distortion[i]), 4)), LINEAR) for i in sorted(keep)]
+
+
+def smooth_path(keyframes: list[Keyframe], step: float = 0.1) -> list[Keyframe]:
+    """The same move without stopping at the keyframes in the middle; starts and ends gently."""
+    ks = sorted(keyframes, key=lambda k: k.t)
+    if len(ks) < 3:
+        return ks
+    x = np.array([k.t for k in ks])
+    t = np.linspace(x[0], x[-1], max(2, int(math.ceil((x[-1] - x[0]) / step)) + 1))
+    return linear_keyframes(t, *(glide(x, [getattr(k.view, f) for k in ks], t, flat_ends=True)
+                                 for f in ("yaw", "pitch", "roll", "fov", "distortion")))
+
+
+def locate(view: View, yaw: float, pitch: float, w: int, h: int) -> tuple[float, float] | None:
+    """Pixel where a direction shows up in a view, or None if it is outside the frame."""
+    y, p = math.radians(-yaw), math.radians(pitch)
+    d = np.array([math.cos(p) * math.sin(y), math.sin(p), math.cos(p) * math.cos(y)]) @ _rot(view.yaw, view.pitch, view.roll)
+    s = math.hypot(d[0], d[1])
+    r = s / max(1e-6, d[2] + view.distortion)
+    half = math.tan(math.radians(view.fov) / 2)
+    px, py = (r * d[0] / s, r * d[1] / s) if s > 1e-9 else (0.0, 0.0)
+    px, py = w / 2 + px / half * h / 2, h / 2 - py / half * h / 2
+    return (px, py) if 0 <= px < w and 0 <= py < h and d[2] + view.distortion > 1e-6 else None
 
 
 def horizontal_angle(fov: float, distortion: float, aspect: float = 16 / 9) -> float:

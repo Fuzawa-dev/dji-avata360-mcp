@@ -28,7 +28,7 @@ from pathlib import Path
 
 import psutil
 
-from . import media
+from . import install, media
 
 DJI_ROOT = Path(os.environ.get("LOCALAPPDATA", "")) / "DJI Studio"
 PROJECTS = DJI_ROOT / "project"
@@ -131,6 +131,34 @@ def load(pid: int) -> tuple[Path, dict]:
     return p, json.loads(p.read_text(encoding="utf-8"))
 
 
+def load_for_write(pid: int) -> tuple[Path, dict]:
+    """Like load, but refuses a draft that is not in the known format (DJI Studio may change it in an update)."""
+    check_writable(pid)
+    path = latest_generation(pid)
+    raw = path.read_text(encoding="utf-8")
+    try:
+        doc = json.loads(raw)
+        nodes = doc["data"]["nodes"]
+        root = next(n for n in nodes if n["__type__"] == "Draft")
+        known = (doc.get("signature_method") == "crc32" and isinstance(root["tracks"], list)
+                 and any(n["id"] == root["draft_settings"] for n in nodes))
+        body = raw[raw.index('"data":') + len('"data":'):raw.rindex("}")].strip()
+        signed = format(zlib.crc32(body.encode("utf-8")), "08x") == doc["signature"]
+    except (ValueError, KeyError, TypeError, StopIteration):
+        known = signed = False
+    if not (known and signed):
+        raise RuntimeError(f"project {pid} is not in the project format this server knows, so it was left alone. "
+                           f"{install.version_warning() or 'The draft file may be damaged.'}")
+    return path, doc
+
+
+def save(path: Path, data: dict) -> None:
+    """Swap the draft file in one step, so that a crash cannot leave half a file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(dump_signed(data), encoding="utf-8", newline="")
+    os.replace(tmp, path)
+
+
 # ---------------------------------------------------------------- reading
 
 def _deg(r: float) -> float:
@@ -140,7 +168,7 @@ def _deg(r: float) -> float:
 def _kf_out(k: dict, in_us: int) -> dict:
     v = k.get("v", [0, 0, 0, 60, 1])
     return {"t": round((k.get("p", 0) - in_us) / 1e6, 3), "yaw": _deg(v[1]), "pitch": _deg(v[0]),
-            "roll": _deg(v[2]), "fov": round(v[3], 2), "distortion": round(v[4], 3), "ease": k.get("e", 3)}
+            "roll": _deg(v[2]), "fov": round(v[3], 2), "distortion": round(v[4], 3), "ease": k.get("e", 0)}
 
 
 def summarize(doc: dict) -> dict:
@@ -192,7 +220,7 @@ class ClipSpec:
 def _kf_in(k: dict, in_us: int) -> dict:
     d = {"v": [math.radians(float(k.get("pitch", 0))), math.radians(float(k.get("yaw", 0))),
                math.radians(float(k.get("roll", 0))), float(k.get("fov", 60)), float(k.get("distortion", 1.0))],
-         "e": int(k.get("ease", 3))}
+         **({"e": int(k.get("ease", 3))} if int(k.get("ease", 3)) else {})}
     p = in_us + int(round(float(k.get("t", 0)) * 1e6))
     if p:
         d = {"p": p, **d}
@@ -271,8 +299,7 @@ def backup(pid: int) -> Path:
 
 def make_blank(pid: int, ratio: str | None = None) -> None:
     """Empty a (freshly duplicated) project: one video track, no clips."""
-    check_writable(pid)
-    path, doc = load(pid)
+    path, doc = load_for_write(pid)
     nodes = doc["data"]["nodes"]
     d = next(n for n in nodes if n["__type__"] == "Draft")
     settings = next(n for n in nodes if n["id"] == d["draft_settings"])
@@ -281,7 +308,7 @@ def make_blank(pid: int, ratio: str | None = None) -> None:
     track = {"__type__": "Track", "id": new_id(), "parent_id": d["id"], "type": 1, "volume": 1.0}
     d["tracks"], d["assets"] = [track["id"]], []
     doc["data"]["nodes"] = [track, d, settings]
-    path.write_text(dump_signed(doc["data"]), encoding="utf-8", newline="")
+    save(path, doc["data"])
 
 
 def check_writable(pid: int) -> None:
@@ -290,13 +317,22 @@ def check_writable(pid: int) -> None:
                            "otherwise DJI Studio overwrites the change when it saves.")
 
 
+def _main_track(tracks: list[dict], by: dict[str, dict]) -> dict | None:
+    """The video track to fill: the first one holding video, else an empty one. Never a track that holds
+    anything else, such as music."""
+    def is_video(clip: dict) -> bool:
+        return "Video" in str(by.get(clip["id"], {}).get("__type__"))
+
+    video = [t for t in tracks if t.get("type") == 1 and all(is_video(c) for c in t.get("clips", []))]
+    return next((t for t in video if t.get("clips")), None) or next(iter(video), None)
+
+
 def write_timeline(pid: int, clips: list[ClipSpec], ratio: str | None = None, fps: int | None = None,
                    dry_run: bool = False) -> dict:
     """Replace the main video track of project `pid` with `clips`, placed back to back."""
     if not clips:
         raise ValueError("clips is empty")
-    check_writable(pid)
-    path, doc = load(pid)
+    path, doc = load_for_write(pid)
     nodes: list[dict] = doc["data"]["nodes"]
     by = {n["id"]: n for n in nodes}
     draft = next(n for n in nodes if n["__type__"] == "Draft")
@@ -310,9 +346,9 @@ def write_timeline(pid: int, clips: list[ClipSpec], ratio: str | None = None, fp
     fps_v = f[0] / f[1]
 
     tracks = [by[t] for t in draft.get("tracks", []) if t in by]
-    main = next((t for t in tracks if t.get("clips")), None) or next(iter(tracks), None)
+    main = _main_track(tracks, by)
     if main is None:
-        main = {"__type__": "Track", "id": new_id(), "parent_id": draft["id"], "index": 1, "type": 1, "volume": 1.0}
+        main = {"__type__": "Track", "id": new_id(), "parent_id": draft["id"], "type": 1, "volume": 1.0}
         nodes.append(main)
         draft["tracks"].append(main["id"])
     old_clip_ids = {c["id"] for c in main.get("clips", [])}
@@ -378,9 +414,11 @@ def write_timeline(pid: int, clips: list[ClipSpec], ratio: str | None = None, fp
 
     result = {"project": pid, "draft": str(path), "duration": round(cursor / 1e6, 3), "clips": report,
               "fps": settings.get("fps"), "ratio": settings.get("ratio")}
+    if install.version_warning():
+        result["warning"] = install.version_warning()
     if dry_run:
         result["dry_run"] = True
         return result
     result["backup"] = str(backup(pid))
-    path.write_text(dump_signed(doc["data"]), encoding="utf-8", newline="")
+    save(path, doc["data"])
     return result

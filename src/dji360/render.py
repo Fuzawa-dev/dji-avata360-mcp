@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import media, projection as P, telemetry
+from . import color, media, projection as P, telemetry
 from .previews import aspect_size, world_equirect
 
 
@@ -36,42 +36,52 @@ def _encoder() -> list[str]:
     return ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
 
 
+def _safe_output(out: str, clips: list[RenderClip], overwrite: bool) -> Path:
+    p = Path(out).resolve()
+    if p.suffix.lower() not in (".mp4", ".mov"):
+        raise ValueError(f"output must be an .mp4 or .mov file, not {p.name}")
+    if any(p == Path(c.file).resolve() for c in clips):
+        raise ValueError(f"{p} is one of the source files")
+    if p.exists() and not overwrite:
+        raise FileExistsError(f"{p} already exists. Choose another name, or pass overwrite=true to replace it")
+    return p
+
+
 def _boost_levels(path: str, clips: list[RenderClip]) -> tuple[float, float]:
     """One set of levels for every clip cut from a file, so the draft neither flickers nor jumps."""
     mids = [(c.source_in + c.source_out) / 2 for c in clips if media.norm(c.file) == path][:5]
-    ls = [media.log_levels(world_equirect(path, t, 1024, boost=False)) for t in mids]
+    ls = [color.log_levels(world_equirect(path, t, 1024, boost=False)) for t in mids]
     return float(np.mean([l[0] for l in ls])), float(np.mean([l[1] for l in ls]))
 
 
 def render(clips: list[RenderClip], out: str, aspect: str = "16:9", long_side: int = 1920,
            fps: str = "30000/1001", lens: int | None = None, boost: bool | None = None,
-           use_proxy: bool = False) -> dict:
+           use_proxy: bool = False, overwrite: bool = False) -> dict:
+    out_p = _safe_output(out, clips, overwrite)
+    tmp = out_p.with_name(f"{out_p.stem}.rendering{out_p.suffix}")
     w, h = aspect_size(aspect, long_side)
     lens = lens or min(3840, max(1440, long_side // 2 * 2))
     if use_proxy:
         lens = 960
     num, den = (int(x) for x in fps.split("/")) if "/" in fps else (int(float(fps) * 1000), 1000)
     rate = num / den
-    out_p = Path(out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     enc = subprocess.Popen(
         [media.FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", fps,
-         "-i", "-", *_encoder(), "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_p)],
+         "-i", "-", *_encoder(), "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(tmp)],
         stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=media.NO_WINDOW)
     started = time.time()
     frames_total = 0
     levels: dict[str, tuple[float, float]] = {}
     workers = max(2, min(8, (os.cpu_count() or 4) // 2))
     pool = ThreadPoolExecutor(workers)
+    dec = None
     try:
         for clip in clips:
             path = media.norm(clip.file)
             att = telemetry.Attitude.of(path)
-            if boost is None:
-                do_boost = (media.color_mode(media.sidecar(path, ".SRT")) or "").startswith("dlog")
-            else:
-                do_boost = boost
-            if do_boost and path not in levels:
+            log = color.is_log(path) if boost is None else boost
+            if log and not color.has_lut() and path not in levels:
                 levels[path] = _boost_levels(path, clips)
             lv = levels.get(path)
             dur = clip.source_out - clip.source_in
@@ -88,13 +98,13 @@ def render(clips: list[RenderClip], out: str, aspect: str = "16:9", long_side: i
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 creationflags=media.NO_WINDOW)
 
-            def make(buf: bytes, t_rel: float, clip=clip, att=att, lv=lv) -> bytes:
+            def make(buf: bytes, t_rel: float, clip=clip, att=att, log=log, lv=lv) -> bytes:
                 raw = np.frombuffer(buf, np.uint8).reshape(lens, 2 * lens, 3)
                 R = att.cam_matrix(clip.source_in + t_rel)
                 maps = P.view_lens_maps(P.view_at(clip.keyframes, t_rel), R, att.ref_heading, w // 2, h // 2,
                                         raw.shape[1], raw.shape[0])
                 frame = P.remap_dual(raw, maps, (w, h))
-                return (media.log_boost(frame, lv) if lv else frame).tobytes()
+                return (color.grade(frame, lv) if log else frame).tobytes()
 
             pending: deque = deque()
             got = 0
@@ -116,14 +126,18 @@ def render(clips: list[RenderClip], out: str, aspect: str = "16:9", long_side: i
             frames_total += got
         enc.stdin.close()
         err = enc.stderr.read().decode("utf-8", "replace")
-        rc = enc.wait(timeout=600)
-    except Exception:
-        enc.kill()
+        if enc.wait(timeout=600):
+            raise RuntimeError(f"encoder failed: {err[-500:]}")
+        os.replace(tmp, out_p)
+    except BaseException:
+        for proc in (dec, enc):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        tmp.unlink(missing_ok=True)
         raise
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
-    if rc:
-        raise RuntimeError(f"encoder failed: {err[-500:]}")
     return {"output": str(out_p), "frames": frames_total, "duration": round(frames_total / rate, 3),
             "size": f"{w}x{h}", "fps": fps, "seconds_taken": round(time.time() - started, 1),
-            "note": "Draft render (gyro-levelled, no DJI stitcher/LUT). Use dji_export for the final."}
+            "note": "Draft render (gyro-levelled, without DJI's stitcher). Use dji_export for the final."}

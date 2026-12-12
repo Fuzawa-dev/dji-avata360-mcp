@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 from PIL import Image as PILImage, ImageDraw, ImageFont
 
-from . import media, projection as P, telemetry
+from . import color, media, projection as P, telemetry
 
 _FONT_CACHE: dict[int, ImageFont.ImageFont] = {}
 
@@ -40,8 +40,8 @@ def world_equirect(path: str, t: float, width: int = 2048, boost: bool | None = 
     maps = P.world_equirect_maps(att.cam_matrix(t), att.ref_heading, width, raw.shape[1], raw.shape[0])
     eq = P.remap_dual(raw, maps)
     if boost is None:
-        boost = (media.color_mode(media.sidecar(path, ".SRT")) or "").startswith("dlog")
-    return media.log_boost(eq) if boost else eq
+        boost = color.is_log(path)
+    return color.grade(eq) if boost else eq
 
 
 def to_jpeg(img: np.ndarray | PILImage.Image, quality: int = 82) -> bytes:
@@ -59,6 +59,15 @@ def _label(draw: ImageDraw.ImageDraw, xy, text: str, size: int = 16) -> None:
     draw.text((x, y), text, fill=(255, 235, 80), font=f)
 
 
+def cross(im: PILImage.Image, view: P.View, yaw: float, pitch: float) -> None:
+    """Mark a direction in a rendered view."""
+    at = P.locate(view, yaw, pitch, im.width, im.height)
+    if at:
+        d, (x, y) = ImageDraw.Draw(im), at
+        for a, b in (((x - 9, y), (x + 9, y)), ((x, y - 9), (x, y + 9))):
+            d.line((a, b), fill=(255, 40, 40), width=2)
+
+
 def annotate_equirect(eq: np.ndarray, title: str) -> PILImage.Image:
     im = PILImage.fromarray(eq)
     d = ImageDraw.Draw(im)
@@ -67,8 +76,10 @@ def annotate_equirect(eq: np.ndarray, title: str) -> PILImage.Image:
         x = int(P.equirect_x_for_yaw(yaw, w)) if abs(yaw) != 180 else (0 if yaw == 180 else w - 1)
         major = yaw % 90 == 0
         d.line((x, 0, x, h), fill=(255, 255, 0) if major else (200, 200, 200), width=2 if major else 1)
-        if major:
-            _label(d, (min(max(x + 3, 2), w - 52), h - 22), f"{yaw:+d}" if yaw else "0", 13)
+        _label(d, (min(max(x + 3, 2), w - 52), h - 22), f"{yaw:+d}" if yaw else "0", 13)
+    for yaw in range(-165, 180, 15):  # ticks to read a subject's yaw by
+        x = int(P.equirect_x_for_yaw(yaw, w))
+        d.line((x, h // 2 - 7, x, h // 2 + 7), fill=(255, 255, 0), width=2)
     for pitch in (60, 30, 0, -30, -60):
         y = int((0.5 - pitch / 180) * h)
         d.line((0, y, w, y), fill=(0, 255, 255) if pitch == 0 else (140, 140, 140), width=1)

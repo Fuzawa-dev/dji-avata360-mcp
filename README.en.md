@@ -21,6 +21,12 @@ The agent will:
 3. Create a DJI Studio project with the clips, camera keyframes and D-Log M LUT
 4. Export it by driving DJI Studio in the background, without taking over your mouse or keyboard
 
+### Following a subject
+
+When you fly past something that **stays put**, such as a lighthouse, a rock or a house, the agent only has to spot it at three or more moments. The flight data then gives its position, and the camera stays on it for the whole shot. Just ask the agent to keep the subject in frame.
+
+This does not work for moving people or cars. If the drone was hovering or the footage has no GPS data, the camera only glides between the marked positions.
+
 ## Requirements
 
 - Windows with DJI Studio installed, **with its interface set to Simplified Chinese**
@@ -63,12 +69,12 @@ Update with `uv tool upgrade dji-avata360-mcp`, remove with `uv tool uninstall d
 | `list_footage` | List the OSV files in a folder |
 | `panorama_sheet` | Panoramas with an angle grid, for finding subjects |
 | `preview_views` | Preview the picture at given angles |
-| `preview_path` | Preview a camera move |
+| `preview_path` | Preview a camera move or a shot that follows a subject |
 | `render_draft` | Render a quick draft with ffmpeg |
 | `dji_list_projects` | List DJI Studio projects |
 | `dji_read_project` | Read a project's timeline and keyframes |
 | `dji_new_project` | Create a project |
-| `dji_write_timeline` | Write the timeline: clips, keyframes, LUT, aspect ratio |
+| `dji_write_timeline` | Write the timeline: clips, keyframes, subject following, LUT, aspect ratio |
 | `dji_open_project` / `dji_close_project` | Open or close a project |
 | `dji_export` | Export a normal or 360° video |
 | `dji_export_status` | Check export progress |
@@ -79,7 +85,7 @@ Update with `uv tool upgrade dji-avata360-mcp`, remove with `uv tool uninstall d
 - **Keep the mouse pointer off the DJI Studio window while the agent works**, or background clicks may fail. The window can be covered or minimized.
 - `dji_write_timeline` **replaces the project's main video track**. The old draft is first backed up to `%LOCALAPPDATA%\dji-avata360-mcp\backups`.
 - Shots are joined with hard cuts. Add music, titles and transitions in DJI Studio.
-- Color and stitching in previews and drafts are approximate. The DJI Studio export is the real result.
+- Previews and drafts use DJI Studio's own D-Log M LUT, so their color is close to the final video. Their stitching is approximate.
 - DJI Studio remembers the export settings the agent picks and uses them as the new defaults.
 
 ### Restoring a backup
@@ -88,7 +94,7 @@ Close the project in DJI Studio, then replace the whole folder `%LOCALAPPDATA%\D
 
 ## Tested on
 
-One computer only: Windows 10, DJI Studio 1.0.0.30440, a 4K screen at 250% scaling, and D-Log M footage from an Avata 360. Not tested yet:
+One computer only: Windows 10, DJI Studio 1.0.0.30440 and 1.2.46.36626, a 4K screen at 250% scaling, and D-Log M footage from an Avata 360. Not tested yet:
 
 - Other screen scaling, window sizes and Windows versions
 - Starting DJI Studio when it is not running

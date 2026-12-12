@@ -10,7 +10,8 @@ from typing import Any
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from . import draft, gui, media, previews, projection as P, render as R
+from . import draft, gui, install, media, previews, projection as P, render as R
+from .specs import Clip, Follow, Keyframe, View
 
 INSTRUCTIONS = """\
 Edit DJI Avata 360 (.OSV) 360° footage. DJI Studio renders the final video; this server lets you see the
@@ -21,18 +22,21 @@ Angles everywhere use DJI Studio's 自由视角 numbers, so they can be copied b
   pitch degrees, + looks up;  roll degrees
   fov   视场角, the frame's vertical extent (DJI default 60; 80-100 = wide, 40 = tele)
   distortion 0 = rectilinear .. 1 = stereographic/fisheye look (DJI default 1.0)
-Keyframe t is seconds from the clip's in point; easing 3 = DJI's smooth ease-in-out.
+Keyframe t is seconds from the clip's in point. DJI's normal easing (3) stops the camera at every keyframe, so
+for a move with more than two keyframes set smooth=true on the clip.
 
 Typical flow:
  1. list_footage -> panorama_sheet (find subjects: read their yaw/pitch off the labelled grid)
  2. preview_views / preview_path to check framing and moves (these match DJI Studio's render)
+    To hold a fixed subject (lighthouse, rock, house) in frame while the aircraft flies past it, do not guess
+    keyframes: note its yaw/pitch at 3 or more moments and pass them as `follow`.
  3. dji_new_project -> dji_write_timeline -> dji_read_project. Only change one of the user's existing projects
     when they ask for it; that project must be closed in DJI Studio first (dji_close_project).
  4. dji_export to render with DJI Studio, or render_draft for a quick ffmpeg draft.
 Between keyframes the camera takes the short way round; add keyframes in between for longer turns.
 DJI Studio is driven in the background. If a step reports that the mouse pointer rests on its window, ask
 the user to move it. dji_write_timeline makes hard cuts; music, titles and transitions are added in DJI Studio.
-Previews brighten D-Log M footage roughly; DJI Studio applies the real D-Log M LUT.
+Previews of D-Log M footage use DJI Studio's own LUT; only the stitching is approximate.
 """
 
 mcp = MCPServer("dji-avata360", instructions=INSTRUCTIONS)
@@ -55,16 +59,6 @@ def tool(fn):
 
 def _json(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, indent=1, default=str)
-
-
-def _view(d: dict) -> P.View:
-    return P.View(float(d.get("yaw", 0)), float(d.get("pitch", 0)), float(d.get("roll", 0)),
-                  float(d.get("fov", 60)), float(d.get("distortion", 1.0)))
-
-
-def _kfs(items: list[dict]) -> list[P.Keyframe]:
-    return [P.Keyframe(float(k.get("t", 0)), _view(k), int(k.get("ease", 3)))
-            for k in draft.unwrap_yaw(items or [])]
 
 
 def _img(im) -> Image:
@@ -107,17 +101,16 @@ def panorama_sheet(file: str, times: list[float] | None = None, count: int = 4,
 
 
 @tool
-def preview_views(file: str, views: list[dict], aspect: str = "16:9") -> list:
-    """Render DJI-style reframed views. Each view: {"t": seconds, "yaw", "pitch", "roll", "fov", "distortion"}.
+def preview_views(file: str, views: list[View], aspect: str = "16:9") -> list:
+    """Render DJI-style reframed views.
 
     Up to 12 views, e.g. to compare framings of one moment or one framing over time.
     """
     tiles, cache = [], {}
     for v in views[:12]:
-        t = float(v.get("t", 0))
-        if t not in cache:
-            cache[t] = previews.world_equirect(file, t, 2048)
-        tiles.append(previews.view_tile(file, t, _view(v), aspect, 640 if len(views) > 1 else 1280, eq=cache[t]))
+        if v.t not in cache:
+            cache[v.t] = previews.world_equirect(file, v.t, 2048)
+        tiles.append(previews.view_tile(file, v.t, v.view(), aspect, 640 if len(views) > 1 else 1280, eq=cache[v.t]))
     a, b = (float(x) for x in aspect.replace("/", ":").split(":"))
     n = len(tiles)
     cols = min(n, 6) if a < b else (1 if n == 1 else 2 if n <= 4 else 3)
@@ -125,35 +118,43 @@ def preview_views(file: str, views: list[dict], aspect: str = "16:9") -> list:
 
 
 @tool
-def preview_path(file: str, source_in: float, source_out: float, keyframes: list[dict],
-                 aspect: str = "16:9", count: int = 8) -> list:
-    """Contact sheet of a keyframed camera move, interpolated exactly like DJI Studio.
+def preview_path(file: str, source_in: float, source_out: float, keyframes: list[Keyframe] | None = None,
+                 follow: Follow | None = None, smooth: bool = False, aspect: str = "16:9", count: int = 8) -> list:
+    """Contact sheet of a camera move, interpolated exactly like DJI Studio.
 
-    keyframes: [{"t": seconds from source_in, "yaw", "pitch", "roll", "fov", "distortion", "ease": 3}].
+    Give keyframes, or `follow` to hold a fixed subject in frame: the red cross marks where it is expected. If it
+    drifts off, add or correct a sighting near that time.
     """
-    kfs = _kfs(keyframes)
+    kfs, report = Clip(file=file, in_=source_in, out=source_out, keyframes=keyframes or [], follow=follow,
+                       smooth=smooth).path()
     count = max(2, min(16, count))
     tiles = []
     for i in range(count):
         tr = (source_out - source_in) * i / (count - 1)
         v = P.view_at(kfs, tr)
-        tiles.append(previews.view_tile(file, source_in + tr, v, aspect, 560,
-                                        f"+{tr:.1f}s yaw {v.yaw:.0f} pitch {v.pitch:.0f} fov {v.fov:.0f}"))
+        tile = previews.view_tile(file, source_in + tr, v, aspect, 560,
+                                  f"+{tr:.1f}s yaw {v.yaw:.0f} pitch {v.pitch:.0f} fov {v.fov:.0f}")
+        if follow:
+            previews.cross(tile, v, v.yaw - follow.yaw_offset, v.pitch - follow.pitch_offset)
+        tiles.append(tile)
     portrait = aspect.replace("/", ":").split(":")
     cols = 4 if float(portrait[0]) >= float(portrait[1]) else 8
-    return [f"Path over {source_out - source_in:.1f}s ({count} samples)", _img(previews.grid(tiles, min(cols, count)))]
+    note = f"Path over {source_out - source_in:.1f}s ({count} samples)"
+    if report:
+        note += f". Following the subject: {json.dumps(report, ensure_ascii=False)}"
+    return [note, _img(previews.grid(tiles, min(cols, count)))]
 
 
 @tool
-def render_draft(clips: list[dict], output: str, aspect: str = "16:9", long_side: int = 1920,
-                 use_proxy: bool = False) -> str:
-    """Quick ffmpeg render of reframed clips (hard cuts), without DJI Studio.
+def render_draft(clips: list[Clip], output: str, aspect: str = "16:9", long_side: int = 1920,
+                 use_proxy: bool = False, overwrite: bool = False) -> str:
+    """Quick ffmpeg render of reframed clips (hard cuts) to an .mp4, without DJI Studio.
 
-    clips: [{"file", "in", "out", "keyframes": [...]}]. use_proxy=True renders from the low-res .LRF
-    (fast, soft). D-Log M is roughly brightened. For the final video use dji_export.
+    Takes the same clips as dji_write_timeline. use_proxy=True renders from the low-res .LRF (fast, soft).
+    An existing file is only replaced with overwrite=True. For the final video use dji_export.
     """
-    rc = [R.RenderClip(c["file"], float(c["in"]), float(c["out"]), _kfs(c.get("keyframes", []))) for c in clips]
-    return _json(R.render(rc, output, aspect, long_side, use_proxy=use_proxy))
+    rc = [R.RenderClip(c.file, c.in_, c.out, c.path()[0]) for c in clips]
+    return _json(R.render(rc, output, aspect, long_side, use_proxy=use_proxy, overwrite=overwrite))
 
 
 # ---------------------------------------------------------------- DJI Studio projects (files)
@@ -161,8 +162,9 @@ def render_draft(clips: list[dict], output: str, aspect: str = "16:9", long_side
 @tool
 def dji_list_projects() -> str:
     """DJI Studio projects (id, name, length, last change, whether open in DJI Studio now)."""
-    return _json({"studio_running": draft.studio_running(),
-                  "projects": [p.as_dict() for p in draft.list_projects()]})
+    warning = install.version_warning()
+    return _json({"studio_running": draft.studio_running(), "studio_version": install.version(),
+                  **({"warning": warning} if warning else {}), "projects": [p.as_dict() for p in draft.list_projects()]})
 
 
 @tool
@@ -173,20 +175,24 @@ def dji_read_project(project_id: int) -> str:
 
 
 @tool
-def dji_write_timeline(project_id: int, clips: list[dict], ratio: str | None = None,
+def dji_write_timeline(project_id: int, clips: list[Clip], ratio: str | None = None,
                        dry_run: bool = False) -> str:
     """Replace a DJI Studio project's main video track with these clips, back to back, with camera keyframes.
 
-    clips: [{"file": OSV path, "in": s, "out": s,
-             "keyframes": [{"t": s from in, "yaw", "pitch", "roll", "fov", "distortion", "ease": 3}],
-             "stabilize": true, "horizon_correct": true, "dlogm_lut": null (auto from footage)}]
     ratio: "16:9", "9:16", "1:1"... (None keeps the project's). Other tracks (music etc.) are kept.
     The project must not be open in DJI Studio. The previous draft is backed up first.
     """
-    specs = [draft.ClipSpec(c["file"], float(c["in"]), float(c["out"]), c.get("keyframes", []),
-                            bool(c.get("stabilize", True)), bool(c.get("horizon_correct", True)), c.get("dlogm_lut"))
-             for c in clips]
-    return _json(draft.write_timeline(project_id, specs, ratio, dry_run=dry_run))
+    specs, reports = [], {}
+    for i, c in enumerate(clips):
+        kfs, report = c.path()
+        specs.append(draft.ClipSpec(c.file, c.in_, c.out, [{"t": k.t, "ease": k.ease, **k.view.as_dict()} for k in kfs],
+                                    c.stabilize, c.horizon_correct, c.dlogm_lut))
+        if report:
+            reports[i] = report
+    result = draft.write_timeline(project_id, specs, ratio, dry_run=dry_run)
+    for i, report in reports.items():
+        result["clips"][i]["follow"] = report
+    return _json(result)
 
 
 # ---------------------------------------------------------------- DJI Studio window (runs in the background)

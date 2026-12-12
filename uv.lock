@@ -230,7 +230,7 @@ wheels = [
 
 [[package]]
 name = "dji-avata360-mcp"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
@@ -239,6 +239,7 @@ dependencies = [
     { name = "opencv-python-headless" },
     { name = "pillow" },
     { name = "psutil" },
+    { name = "pydantic" },
     { name = "uiautomation" },
     { name = "winrt-runtime" },
     { name = "winrt-windows-foundation" },
@@ -256,6 +257,7 @@ requires-dist = [
     { name = "opencv-python-headless" },
     { name = "pillow" },
     { name = "psutil" },
+    { name = "pydantic", specifier = ">=2" },
     { name = "uiautomation" },
     { name = "winrt-runtime" },
     { name = "winrt-windows-foundation" },

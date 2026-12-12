@@ -18,17 +18,16 @@ import subprocess
 import threading
 import time
 import unicodedata
-import winreg
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
 import psutil
-from PIL import Image
+from PIL import Image, ImageChops
 
 import uiautomation as uia
 
-from . import draft
+from . import draft, install
 
 _user32, _gdi32 = ctypes.windll.user32, ctypes.windll.gdi32
 _user32.GetWindowDC.restype = w.HDC
@@ -37,6 +36,10 @@ _user32.ReleaseDC.argtypes = [w.HWND, w.HDC]
 _user32.PrintWindow.argtypes = [w.HWND, w.HDC, w.UINT]
 _user32.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 _user32.ScreenToClient.argtypes = [w.HWND, ctypes.POINTER(w.POINT)]
+_user32.FindWindowExW.restype = w.HWND
+_user32.FindWindowExW.argtypes = [w.HWND, w.HWND, w.LPCWSTR, w.LPCWSTR]
+_user32.GetWindow.restype = w.HWND
+_user32.GetWindow.argtypes = [w.HWND, w.UINT]
 _gdi32.CreateCompatibleDC.restype = w.HDC
 _gdi32.CreateCompatibleDC.argtypes = [w.HDC]
 _gdi32.CreateCompatibleBitmap.restype = w.HBITMAP
@@ -69,39 +72,6 @@ def norm_text(s: str) -> str:
 
 # ---------------------------------------------------------------- finding DJI Studio
 
-def install_exe() -> Path | None:
-    env = os.environ.get("DJI_STUDIO_EXE")
-    if env and Path(env).exists():
-        return Path(env)
-    for p in psutil.process_iter(["name", "exe"]):
-        if (p.info["name"] or "").lower() == "dji studio.exe" and p.info["exe"]:
-            exe = Path(p.info["exe"])
-            launcher = exe.parent.parent / "DJI Studio.exe"
-            return launcher if launcher.exists() else exe
-    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-        for key in (r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-                    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"):
-            try:
-                with winreg.OpenKey(root, key) as k:
-                    for i in range(winreg.QueryInfoKey(k)[0]):
-                        try:
-                            with winreg.OpenKey(k, winreg.EnumKey(k, i)) as sk:
-                                if "DJI Studio" in winreg.QueryValueEx(sk, "DisplayName")[0]:
-                                    loc = Path(winreg.QueryValueEx(sk, "InstallLocation")[0]) / "DJI Studio.exe"
-                                    if loc.exists():
-                                        return loc
-                        except OSError:
-                            continue
-            except OSError:
-                continue
-    for drive in "CDEFG":
-        for base in ("", "Program Files/"):
-            p = Path(f"{drive}:/{base}DJI Studio/DJI Studio.exe")
-            if p.exists():
-                return p
-    return None
-
-
 def _find_hwnd() -> int | None:
     pids = {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() == "dji studio.exe"}
     found: list[tuple[int, int]] = []
@@ -124,7 +94,11 @@ def _find_hwnd() -> int | None:
 
 
 class Studio:
-    """One DJI Studio main window. Coordinates are pixels from the window's top-left."""
+    """One DJI Studio main window. Coordinates are pixels from the window's top-left.
+
+    Since 1.2 dialogs open in a second window, "AppOverlay", of the same size exactly on top of the main one;
+    while it is up, that is the window to look at and to click.
+    """
 
     def __init__(self, hwnd: int):
         self.hwnd = hwnd
@@ -139,15 +113,34 @@ class Studio:
         _user32.GetWindowRect(self.hwnd, ctypes.byref(r))
         return r.left, r.top, r.right, r.bottom
 
+    def overlay(self) -> int | None:
+        h = None
+        while h := _user32.FindWindowExW(None, h, None, "AppOverlay"):
+            if _user32.GetWindow(h, 4) == self.hwnd and _user32.IsWindowVisible(h):  # 4 = GW_OWNER
+                return h
+        return None
+
     def shot(self) -> Image.Image:
-        x0, y0, x1, y1 = self.rect()
-        W, H = x1 - x0, y1 - y0
-        dc = _user32.GetWindowDC(self.hwnd)
+        im, over = self._capture(self.hwnd), self.overlay()
+        if over:
+            top = self._capture(over)  # black where it is see-through
+            if top.size == im.size:
+                r, g, b = top.split()
+                solid = ImageChops.lighter(ImageChops.lighter(r, g), b).point(lambda v: 255 if v else 0)
+                im = Image.composite(top, im.point(lambda v: v // 2), solid)
+        return im
+
+    @staticmethod
+    def _capture(hwnd: int) -> Image.Image:
+        box = w.RECT()
+        _user32.GetWindowRect(hwnd, ctypes.byref(box))
+        W, H = box.right - box.left, box.bottom - box.top
+        dc = _user32.GetWindowDC(hwnd)
         mem = _gdi32.CreateCompatibleDC(dc)
         bmp = _gdi32.CreateCompatibleBitmap(dc, W, H)
         old = _gdi32.SelectObject(mem, bmp)
         try:
-            if not _user32.PrintWindow(self.hwnd, mem, 2):  # PW_RENDERFULLCONTENT
+            if not _user32.PrintWindow(hwnd, mem, 2):  # PW_RENDERFULLCONTENT
                 raise StudioError("could not capture the DJI Studio window")
             hdr = _BITMAPINFOHEADER(40, W, -H, 1, 32, 0, 0, 0, 0, 0, 0)
             buf = ctypes.create_string_buffer(W * H * 4)
@@ -157,7 +150,7 @@ class Studio:
             _gdi32.SelectObject(mem, old)
             _gdi32.DeleteObject(bmp)
             _gdi32.DeleteDC(mem)
-            _user32.ReleaseDC(self.hwnd, dc)
+            _user32.ReleaseDC(hwnd, dc)
 
     def ocr(self, box: tuple[int, int, int, int] | None = None, zoom: float = 1.0) -> list[tuple[str, tuple]]:
         """[(normalised text, (x0, y0, x1, y1) in window coordinates)]"""
@@ -207,44 +200,63 @@ class Studio:
         return next((k for k in self.children() if k.AutomationId == aid), None)
 
     def dialogs(self) -> list:
-        return [k for k in self.children() if k.ControlTypeName == "WindowControl"]
+        # since 1.2 the editor also keeps a "playerOverlay" window over the player at all times
+        found = [k for k in self.children() if k.ControlTypeName == "WindowControl"
+                 and k.AutomationId != "playerOverlay" and k.Name != "AppOverlay"]
+        over = self.overlay()
+        if over:
+            found += [k for k in uia.ControlFromHandle(over).GetChildren() if k.ControlTypeName == "WindowControl"]
+        return found
 
     def tabs(self) -> list:
         ts = [k for k in self.children() if k.AutomationId.startswith("delegateItemForProjectListView")]
         return sorted(ts, key=lambda k: int(re.sub(r"\D", "", k.AutomationId) or 0))
 
     # -- acting
-    def _lparam(self, x: int, y: int) -> int:
+    def _target(self) -> int:
+        """The window that takes clicks and keys."""
+        over = self.overlay()
+        if over is None:
+            return self.hwnd
+        if _user32.GetWindowLongW(over, -20) & 0x20:  # WS_EX_TRANSPARENT
+            # DJI Studio sometimes leaves the overlay click-through; clicking the window behind it makes it solid
+            # again. With a dialog up, the export button there does nothing.
+            button = self.by_id("appBar_exportRectangle")
+            if button is not None:
+                a, b, c, d = self.rel(button)
+                self._send(self.hwnd, (a + c) // 2, (b + d) // 2)
+                time.sleep(0.3)
+        return over
+
+    def _send(self, hwnd: int, x: int, y: int, down: int = 0x0201, up: int = 0x0202, key: int = 1,
+              hover: float = 0.08) -> None:
         x0, y0, _, _ = self.rect()
         p = w.POINT(x0 + int(x), y0 + int(y))
-        _user32.ScreenToClient(self.hwnd, ctypes.byref(p))
-        return ((p.y & 0xFFFF) << 16) | (p.x & 0xFFFF)
+        _user32.ScreenToClient(hwnd, ctypes.byref(p))
+        at = ((p.y & 0xFFFF) << 16) | (p.x & 0xFFFF)
+        _user32.PostMessageW(hwnd, 0x0200, 0, at)
+        time.sleep(hover)
+        _user32.PostMessageW(hwnd, down, key, at)
+        time.sleep(0.06)
+        _user32.PostMessageW(hwnd, up, 0, at)
 
     def click(self, x: int, y: int) -> None:
-        lp = self._lparam(x, y)
-        _user32.PostMessageW(self.hwnd, 0x0200, 0, lp)
-        time.sleep(0.08)
-        _user32.PostMessageW(self.hwnd, 0x0201, 1, lp)
-        time.sleep(0.06)
-        _user32.PostMessageW(self.hwnd, 0x0202, 0, lp)
+        self._send(self._target(), x, y)
 
     def right_click(self, x: int, y: int) -> None:
-        lp = self._lparam(x, y)
-        _user32.PostMessageW(self.hwnd, 0x0200, 0, lp)
-        time.sleep(0.15)
-        _user32.PostMessageW(self.hwnd, 0x0204, 2, lp)
-        time.sleep(0.06)
-        _user32.PostMessageW(self.hwnd, 0x0205, 0, lp)
+        self._send(self._target(), x, y, 0x0204, 0x0205, 2, 0.15)
 
     def type_text(self, text: str) -> None:
+        hwnd = self._target()
         for ch in text:
-            _user32.PostMessageW(self.hwnd, 0x0102, ord(ch), 1)
+            _user32.PostMessageW(hwnd, 0x0102, ord(ch), 1)
             time.sleep(0.03)
 
     def press_enter(self) -> None:
-        _user32.PostMessageW(self.hwnd, 0x0100, 0x0D, 0x001C0001)
+        hwnd = self._target()
+        _user32.PostMessageW(hwnd, 0x0100, 0x0D, 0x001C0001)
         time.sleep(0.05)
-        _user32.PostMessageW(self.hwnd, 0x0101, 0x0D, 0xC01C0001)
+        _user32.PostMessageW(hwnd, 0x0101, 0x0D, 0xC01C0001)
 
     def click_ctrl(self, ctrl) -> None:
         a, b, c, d = self.rel(ctrl)
@@ -256,7 +268,7 @@ class Studio:
         lp = (((y0 + int(y)) & 0xFFFF) << 16) | ((x0 + int(x)) & 0xFFFF)
         _user32.PostMessageW(self.hwnd, 0x020A, wp, lp)
 
-    def until(self, act: Callable[[], None], done: Callable[[], bool], what: str, tries: int = 4,
+    def until(self, act: Callable[[], None], done: Callable[[], bool], what: str, tries: int = 6,
               wait: float = 2.0) -> None:
         """Do `act` until `done`; never repeats the action once the state is reached."""
         if done():
@@ -302,7 +314,7 @@ def studio(launch: bool = True):
     with LOCK, uia.UIAutomationInitializerInThread():
         hwnd = _find_hwnd()
         if hwnd is None and launch:
-            exe = install_exe()
+            exe = install.exe()
             if exe is None:
                 raise StudioError("DJI Studio not found; set the DJI_STUDIO_EXE environment variable")
             subprocess.Popen([str(exe)], cwd=str(exe.parent))
