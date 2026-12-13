@@ -137,3 +137,37 @@ def dual_fisheye_frame(path: str, t: float, prefer_proxy: bool = True, lens: int
     if r.returncode or len(r.stdout) < need:
         raise RuntimeError(f"ffmpeg frame extraction failed at {t}s: {r.stderr.decode('utf-8', 'replace')[-400:]}")
     return np.frombuffer(r.stdout[:need], np.uint8).reshape(lens, 2 * lens, 3)
+
+
+def dual_fisheye_frames(path: str, start: float, end: float, step: float, lens: int = 960, chunk: float = 4.0,
+                        backward: bool = False):
+    """Raw dual-fisheye frames about every `step` seconds from start to end, as (time, frame) with each frame's own
+    time; from the end back to the start if `backward`. Decodes a few seconds at a time."""
+    path = norm(path)
+    lrf = sidecar(path, ".LRF") if path.lower().endswith(".osv") else None
+    src = lrf or path
+    scale = f"scale={2 * lens}:{lens}" if lrf or path.lower().endswith(".lrf") else None
+    edges = [x for x in np.arange(start, end, chunk)] or [start]
+    spans = [(x, min(end, x + chunk)) for x in edges]
+    if backward:
+        spans = spans[::-1]
+    need = 2 * lens * lens * 3
+    for lo, hi in spans:
+        pick = (f"select='gte(t\\,{lo - 0.02:.3f})*lte(t\\,{hi + 0.02:.3f})*"
+                f"(isnan(prev_selected_t)+gte(t-prev_selected_t\\,{step * 0.9:.3f}))'")
+        if scale:
+            graph = f"[0:v:0]{pick},showinfo,{scale},format=rgb24"
+        else:
+            graph = (f"[0:v:0]{pick},showinfo,scale={lens}:{lens}[a];[0:v:1]{pick},scale={lens}:{lens}[b];"
+                     f"[a][b]hstack,format=rgb24")
+        cmd = [FFMPEG, "-v", "info", "-copyts", "-ss", f"{max(0.0, lo - 0.5):.3f}", "-t", f"{hi - lo + 0.6:.3f}",
+               "-i", src, "-filter_complex", graph, "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
+        r = run(cmd, 600, binary=True)
+        times = [float(x) for x in re.findall(rb"pts_time:\s*([\d.]+)", r.stderr)]
+        n = min(len(times), len(r.stdout) // need)
+        if r.returncode or not n:
+            raise RuntimeError(f"ffmpeg could not read frames {lo:.1f}-{hi:.1f}s: "
+                               f"{r.stderr.decode('utf-8', 'replace')[-300:]}")
+        pairs = [(times[i], np.frombuffer(r.stdout[i * need:(i + 1) * need], np.uint8).reshape(lens, 2 * lens, 3))
+                 for i in range(n)]
+        yield from (pairs[::-1] if backward else pairs)

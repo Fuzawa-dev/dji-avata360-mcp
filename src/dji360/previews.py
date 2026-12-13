@@ -62,13 +62,13 @@ def _label(draw: ImageDraw.ImageDraw, xy, text: str, size: int = 16) -> None:
     draw.text((x, y), text, fill=(255, 235, 80), font=f)
 
 
-def cross(im: PILImage.Image, view: P.View, yaw: float, pitch: float) -> None:
+def cross(im: PILImage.Image, view: P.View, yaw: float, pitch: float, color=(255, 40, 40)) -> None:
     """Mark a direction in a rendered view."""
     at = P.locate(view, yaw, pitch, im.width, im.height)
     if at:
         d, (x, y) = ImageDraw.Draw(im), at
         for a, b in (((x - 9, y), (x + 9, y)), ((x, y - 9), (x, y + 9))):
-            d.line((a, b), fill=(255, 40, 40), width=2)
+            d.line((a, b), fill=color, width=2)
 
 
 def annotate_equirect(eq: np.ndarray, title: str) -> PILImage.Image:

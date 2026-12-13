@@ -46,6 +46,17 @@ The remaining error at each sighting is interpolated over time, so the path pass
 
 On a 38-second flyby at 50-110 m, three sightings spread over the clip kept the subject within 2-4 degrees of the center. Sightings bunched together in the middle were off by up to 30 degrees at the ends.
 
+## Tracking a subject
+
+`track_subject` finds a marked subject again in the footage, so the agent does not have to read three sightings off panorama sheets.
+
+- Frames are decoded every 0.25 s straight from the dual fisheye (the low-resolution stream when the file has one), with their exact times (`select` + `showinfo`, `-copyts`). Each one is undistorted into a 256 px, 40-degree view aimed where the subject is expected, using the lens maps and the attitude at that frame's time, then turned to grey with CLAHE.
+- A 48 px template around the subject is searched for with normalized cross-correlation. It is updated at every step and pulled back towards the first template so it does not drift. A match counts at a score of 0.6 or more and within 6 degrees of the prediction (constant speed from the last steps). Tracking runs from the mark forwards and backwards, and stops after a second without a match.
+- The matches are then fitted with the same model as above (position, `c`), first near the mark and widening, keeping matches within `2.5 + atan(3 m / distance)` degrees of the fit. A second pass searches around the fitted direction only, the fit is redone on its matches, and the times with no match within 0.6 s are reported as lost; there the fitted direction stands in.
+- Without flight data the visual matches are used as they are, with a warning.
+
+On the lighthouse flyby (47 s, 52-119 m), a mark at a clear moment gave 145 matches within 2.3 degrees on average (5.3 at most) of the hand-read path, in about 12 s. A mark on the wrong thing (the lighthouse hidden behind a cliff) tracked the cliff and was flagged by the fit and the lost stretches.
+
 ## Shot styles
 
 A style moves the subject's place in the frame instead of the camera directly. A point `x` of the frame's half-width off centre is at `atan(r) + asin(d * r / sqrt(1 + r^2))` degrees from the view's centre, with `r = x * aspect * tan(fov / 2)` and `d` the distortion; that is the inverse of the projection above along the horizontal centre line.
@@ -83,7 +94,9 @@ Short gaps are bridged, overlapping candidates keep the higher score, and the be
 
 ## Driving the window
 
+- DJI Studio is started through Explorer, like a double-click. MCP clients stop a server by killing everything it started (on Windows through a job object), and a DJI Studio started directly from the server went down with it. Its helper processes (`--type=quicklook` and the like, for the preview in Explorer) run the same exe without a window and are not counted as DJI Studio running.
 - Screenshots come from `PrintWindow`, clicks from `PostMessage`, structure from UI Automation and text from Windows OCR. The mouse, the keyboard and the focused window are left alone.
 - Qt drops the first click after a popup closes, and clicks on a control the real pointer is hovering over. Every click is therefore checked and repeated if it had no effect.
+- The export form scrolls: for 全景视频 it has two more rows (媒体类型, 导出预设) and 码率 is below the fold. Its dropdowns show about five items and scroll too; 60fps is out of sight while 50fps is chosen. Rows and items are therefore searched for while scrolling, and a number has to match exactly, so a missing 60fps is an error rather than the nearest 50fps.
 - While a dropdown is open, the main window has one more `WindowControl` child. The export dialog is open when a control with the id `globalExportConfirm` exists.
 - Since 1.2, dialogs are drawn in a second top-level window named `AppOverlay`, which lies exactly over the main window and takes the clicks. It is sometimes left click-through (`WS_EX_TRANSPARENT`); a click on the main window behind it fixes that. The editor also has a permanent `WindowControl` with the id `playerOverlay` that is not a dialog.

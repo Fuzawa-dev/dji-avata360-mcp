@@ -11,7 +11,7 @@ import numpy as np
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from . import draft, follow, gui, install, media, moments, previews, projection as P, render as R, telemetry
+from . import draft, follow, gui, install, media, moments, previews, projection as P, render as R, telemetry, track
 from .specs import Clip, Follow, Keyframe, Sighting, View, sequence
 
 INSTRUCTIONS = """\
@@ -31,7 +31,8 @@ Typical flow:
     -> find_moments for the stretches worth cutting (passes, orbits, turns, dives, low fast runs)
  2. preview_views / preview_path to check framing and moves (these match DJI Studio's render)
     To hold a fixed subject (lighthouse, rock, house) in frame while the aircraft flies past it, do not guess
-    keyframes: note its yaw/pitch at 3 or more moments and pass them as `follow`, with a style:
+    keyframes: mark it once (its yaw/pitch at a moment where it is clearly visible) with track_subject, check the
+    sheet it returns, and pass its sightings as `follow` (or read 3 or more sightings yourself), with a style:
     flyby (room ahead, wider at the pass, then a look back), reveal (look down along the flight path, then up
     onto the subject), orbit or center; bank leans the horizon into turns. Pass the output's aspect to
     preview_path: the framing and comfort limits depend on it.
@@ -45,7 +46,7 @@ clip; the cut itself stays hard. Music, titles and DJI Studio's own transition e
 Previews of D-Log M footage use DJI Studio's own LUT; only the stitching is approximate.
 """
 
-mcp = MCPServer("dji-avata360", instructions=INSTRUCTIONS)
+mcp = MCPServer("dji-avata360", instructions=INSTRUCTIONS, version=version("dji-avata360-mcp"))
 
 
 def tool(fn):
@@ -122,6 +123,45 @@ def find_moments(file: str, sightings: list[Sighting] | None = None, count: int 
     im = moments.draw(result, flight.t)
     result.pop("_draw")
     return [_json(result), _img(im)]
+
+
+@tool
+def track_subject(file: str, t: float, yaw: float, pitch: float, start: float, end: float, count: int = 5) -> list:
+    """Find a fixed subject (lighthouse, rock, house) through a stretch of footage from one mark, and return
+    sightings to pass to `follow`.
+
+    Mark it at one moment `t` (seconds into the file) where it is clearly visible, not behind anything and not tiny:
+    its yaw/pitch, read off panorama_sheet. The subject is followed in the picture and checked against the flight
+    path. Look at the sheet: a red cross is where it was found, a yellow one where it was hidden or lost and the
+    flight path puts it. If a red cross sits on something else, mark the subject again at another moment.
+    start/end: seconds into the file, at most 120 s apart.
+    """
+    info = media.probe(file)
+    start, end = max(0.0, start), min(end, info.duration - 0.1)
+    if not start < end:
+        raise ValueError(f"start must be before end (the file is {info.duration:.1f}s long)")
+    if end - start > 120:
+        raise ValueError("track at most 120 seconds at a time")
+    r = track.track(file, t, yaw, pitch, start, end)
+    lost = r.lost(start, end)
+    found_share = 1 - sum(b - a for a, b in lost) / (end - start)
+    result = {"sightings": [{"t": s.t, "yaw": s.yaw, "pitch": s.pitch} for s in r.sightings(max(3, min(12, count)))],
+              "found_for": f"{found_share:.0%} of {start:g}-{end:g}s", "lost": [list(x) for x in lost]}
+    if r.fit is not None:
+        d = r.fit.at(np.array(sorted(r.seen)))[2]
+        result["subject"] = {"fit_error_deg": round(r.fit.rms, 1), "distance_m": [round(float(d.min())),
+                                                                                  round(float(d.max()))]}
+    if r.warnings:
+        result["warnings"] = r.warnings
+    tiles = []
+    for x in sorted({*np.round(np.linspace(start, end, 7), 2), round(t, 2)}):  # the mark itself, and 7 around it
+        y, p, seen = r.direction(float(x))
+        v = P.View(y, p, 0, 50, 0.5)
+        label = "the mark" if x == round(t, 2) else "found" if seen else "lost"
+        tile = previews.view_tile(file, float(x), v, "1:1", 360, f"{x:.1f}s {label}")
+        previews.cross(tile, v, y, p, (255, 40, 40) if seen else (255, 210, 0))
+        tiles.append(tile)
+    return [_json(result), _img(previews.grid(tiles, 4))]
 
 
 @tool
@@ -270,8 +310,10 @@ def dji_export(project_id: int, name: str | None = None, panorama: bool = False,
                fps: int | None = None, bitrate: str | None = None, wait_seconds: int = 300) -> str:
     """Export a project with DJI Studio, to the export folder set in DJI Studio.
 
-    panorama=False: the reframed video. resolution 720P/1080P/2.7K/4K, fps 25/30/48/50/60, bitrate 较低/推荐/较高.
-    panorama=True: full 360° video (keyframes and effects are not applied). resolution 4K/6K/8K, bitrate 较低/推荐.
+    panorama=False: the reframed video. resolution 720P/1080P/2.7K/4K, fps 24/25/30/48/50/60, bitrate 较低/推荐.
+    panorama=True: full 360° video (keyframes and effects are not applied). resolution 4K/6K/8K, same fps and
+    bitrate.
+    Asking for a value DJI Studio does not offer is an error that lists those it does.
     Anything left out keeps DJI Studio's last-used value; DJI Studio remembers what you set.
     Returns when finished or after wait_seconds; then poll dji_export_status.
     """

@@ -23,7 +23,7 @@ The agent will:
 
 ### Following a subject
 
-When you fly past something that **stays put**, such as a lighthouse, a rock or a house, the agent only has to spot it at three or more moments. The flight data then gives its position, and the camera stays on it for the whole shot. Just ask the agent to keep the subject in frame.
+When you fly past something that **stays put**, such as a lighthouse, a rock or a house, the agent only has to point it out once. `track_subject` follows it through the footage, checks the result against the flight data, and works out where it is for the whole shot, so the camera stays on it. Stretches where it was hidden or lost are reported, with a sheet to check by eye. Just ask the agent to keep the subject in frame.
 
 This does not work for moving people or cars. If the drone was hovering or the footage has no GPS data, the camera only glides between the marked positions.
 
@@ -96,6 +96,7 @@ Update with `uv tool upgrade dji-avata360-mcp`, remove with `uv tool uninstall d
 | `preview_views` | Preview the picture at given angles |
 | `preview_path` | Preview a camera move or a shot that follows a subject |
 | `find_moments` | Find moments worth cutting from the flight data |
+| `track_subject` | Point out a subject once and find it through the rest of the footage |
 | `render_draft` | Render a quick draft with ffmpeg |
 | `dji_list_projects` | List DJI Studio projects |
 | `dji_read_project` | Read a project's timeline and keyframes |
@@ -121,12 +122,19 @@ Close the project in DJI Studio, then replace the whole folder `%LOCALAPPDATA%\D
 
 ## Tested on
 
-One computer only: Windows 10, DJI Studio 1.0.0.30440 and 1.2.46.36626, a 4K screen at 250% scaling, and D-Log M footage from an Avata 360. Not tested yet:
+One computer only: Windows 10, DJI Studio 1.0.0.30440 and 1.2.46.36626, a 4K screen at 250% scaling, and D-Log M footage from an Avata 360. Horizontal, vertical and 360° panorama exports were tested, at several resolutions and frame rates. Not tested yet:
 
 - Other screen scaling, window sizes and Windows versions
-- Starting DJI Studio when it is not running
 - So many projects that the home page has to scroll
 - Footage in the normal color mode (not D-Log M)
+
+Changes to the code can be checked with the automated tests, which need neither footage nor DJI Studio:
+
+```powershell
+uv run pytest
+```
+
+With the environment variable `DJI360_TEST_OSV` set to an .OSV file, a few more checks read real footage.
 
 Please report problems in the [issues](https://github.com/Fuzawa-dev/dji-avata360-mcp/issues), with your DJI Studio version and the error message.
 

@@ -22,7 +22,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
-import psutil
 from PIL import Image, ImageChops
 
 import uiautomation as uia
@@ -73,7 +72,7 @@ def norm_text(s: str) -> str:
 # ---------------------------------------------------------------- finding DJI Studio
 
 def _find_hwnd() -> int | None:
-    pids = {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() == "dji studio.exe"}
+    pids = {p.pid for p in draft.studio_processes()}
     found: list[tuple[int, int]] = []
 
     @ctypes.WINFUNCTYPE(ctypes.c_bool, w.HWND, w.LPARAM)
@@ -266,7 +265,7 @@ class Studio:
         x0, y0, _, _ = self.rect()
         wp = ((notches * 120) & 0xFFFF) << 16
         lp = (((y0 + int(y)) & 0xFFFF) << 16) | ((x0 + int(x)) & 0xFFFF)
-        _user32.PostMessageW(self.hwnd, 0x020A, wp, lp)
+        _user32.PostMessageW(self._target(), 0x020A, wp, lp)
 
     def until(self, act: Callable[[], None], done: Callable[[], bool], what: str, tries: int = 6,
               wait: float = 2.0) -> None:
@@ -308,6 +307,15 @@ def _run_async(factory):
     return box["v"]
 
 
+def _launch(exe: Path) -> None:
+    """Start DJI Studio the way a double-click does: from Explorer, not as a child of this server.
+
+    MCP clients stop a server by killing everything it started (on Windows through a job object), and a DJI
+    Studio started here would go down with it, unsaved work and all."""
+    if not draft.studio_running():
+        subprocess.run(["explorer.exe", str(exe)], timeout=30)  # explorer hands it to the shell and exits
+
+
 @contextmanager
 def studio(launch: bool = True):
     """Exclusive access to the DJI Studio window (starts DJI Studio if it is not running)."""
@@ -317,7 +325,7 @@ def studio(launch: bool = True):
             exe = install.exe()
             if exe is None:
                 raise StudioError("DJI Studio not found; set the DJI_STUDIO_EXE environment variable")
-            subprocess.Popen([str(exe)], cwd=str(exe.parent))
+            _launch(exe)
             end = time.time() + 60
             while hwnd is None and time.time() < end:
                 time.sleep(1)
@@ -556,12 +564,17 @@ def _form(st: Studio):
 
 
 def _row(st: Studio, label: str) -> tuple[int, tuple[int, int, int, int]]:
-    """(y centre of a form row, form pane rect)"""
-    pane, _ = _form(st)
-    box = st.rel(pane)
-    for text, (x0, y0, x1, y1) in st.ocr(box):
-        if text == label and x0 < box[0] + 200 * st.s:
-            return (y0 + y1) // 2, box
+    """(y centre of a form row, form pane rect). The form scrolls: for 全景视频 it has two more rows, and 码率 is
+    below the fold."""
+    for scroll in (0, -3, -3, 12):
+        pane, _ = _form(st)
+        box = st.rel(pane)
+        if scroll:
+            st.wheel((box[0] + box[2]) // 2, (box[1] + box[3]) // 2, scroll)
+            time.sleep(0.6)
+        for text, (x0, y0, x1, y1) in st.ocr(box):
+            if text == label and x0 < box[0] + 200 * st.s and y1 < box[3] - 30 * st.s:
+                return (y0 + y1) // 2, box
     raise StudioError(f"'{label}' is not shown in the export dialog")
 
 
@@ -588,30 +601,61 @@ def _options(st: Studio, label_y: int, box) -> list[tuple[str, int, int]]:
     return items
 
 
+def _find_in_list(st: Studio, label_y: int, box, pick: Callable[[str], bool]) -> tuple[tuple | None, list[str]]:
+    """Look through the open dropdown for an item. The list shows about five items and scrolls (60fps sits
+    below the fold while 50fps is chosen), so it is read from the top down. Returns (item or None, all items)."""
+    def scroll(items, notches):
+        st.wheel(items[len(items) // 2][1], items[len(items) // 2][2], notches)
+        time.sleep(0.4)
+
+    items = _options(st, label_y, box)
+    if items:
+        scroll(items, 10)  # to the top
+        items = _options(st, label_y, box)
+    names: list[str] = []
+    while items:
+        names += [t for t, _, _ in items if t not in names]
+        hit = next((i for i in items if pick(i[0])), None)
+        if hit:
+            return hit, names
+        scroll(items, -1)
+        after = _options(st, label_y, box)
+        if [i[0] for i in after] == [i[0] for i in items]:
+            break
+        items = after
+    return None, names
+
+
 def _bare(t: str) -> str:
     return re.sub(r"[^0-9a-z一-鿿]", "", t.lower())
+
+
+def _number(t: str) -> str:
+    """The leading number of an option ('60' in '60fps', '4' in '4K-3840x2160'): it has to match exactly."""
+    m = re.match(r"\D*(\d+)", norm_text(t))
+    return m.group(1) if m else ""
 
 
 def choose(st: Studio, label: str, want: str) -> str:
     """Set one dropdown of the export dialog; returns the value DJI Studio now shows."""
     want_n = norm_text(want)
     now = _row_value(st, label)
-    if now.lower().startswith(want_n.lower()):
+    if norm_text(now).lower().startswith(want_n.lower()):
         return now
     y, box = _row(st, label)
     st.until(lambda: st.click(box[2] - int(140 * st.s), y), lambda: _popup(st), f"open the {label} list", wait=1.5)
-    items = _options(st, y, box)
-    match = next((i for i in items if i[0].lower() == want_n.lower()), None)
-    if match is None:
-        close = difflib.get_close_matches(want_n.lower(), [i[0].lower() for i in items], 1, 0.6)
-        match = next((i for i in items if close and i[0].lower() == close[0]), None)
+    match, names = _find_in_list(st, y, box, lambda t: t.lower() == want_n.lower())
+    if match is None:  # OCR slips, such as '60fbs'; never another number
+        close = difflib.get_close_matches(want_n.lower(), [n.lower() for n in names], 1, 0.6)
+        if close and _number(close[0]) == _number(want_n):
+            match, _ = _find_in_list(st, y, box, lambda t: t.lower() == close[0])
     if match is None:
         st.until(lambda: st.click(box[2] - int(140 * st.s), y), lambda: not _popup(st), f"close the {label} list", wait=1.5)
-        raise StudioError(f"{label} has no option '{want}'. Shown: {[i[0] for i in items]}")
+        raise StudioError(f"{label} has no option '{want}'. Offered: {names}")
     st.until(lambda: st.click(match[1], match[2]), lambda: not _popup(st), f"pick {want} in {label}", wait=1.5)
     time.sleep(0.6)
     now = _row_value(st, label)
-    if not _bare(now).startswith(_bare(match[0])[:3]):
+    if not _bare(now).startswith(_bare(match[0])[:3]) or _number(now) != _number(want_n):
         raise StudioError(f"{label}: wanted {want}, DJI Studio shows '{now}'")
     return now
 
@@ -619,9 +663,9 @@ def choose(st: Studio, label: str, want: str) -> str:
 def list_options(st: Studio, label: str) -> list[str]:
     y, box = _row(st, label)
     st.until(lambda: st.click(box[2] - int(140 * st.s), y), lambda: _popup(st), f"open the {label} list", wait=1.5)
-    items = [i[0] for i in _options(st, y, box)]
+    _, names = _find_in_list(st, y, box, lambda t: False)
     st.until(lambda: st.click(box[2] - int(140 * st.s), y), lambda: not _popup(st), f"close the {label} list", wait=1.5)
-    return items
+    return names
 
 
 def set_kind(st: Studio, panorama: bool) -> None:
@@ -640,6 +684,9 @@ def set_kind(st: Studio, panorama: bool) -> None:
             return False
 
     if not checked():
+        pane = st.rel(_form(st)[0])  # back to the top of the form, where the choice is
+        st.wheel((pane[0] + pane[2]) // 2, (pane[1] + pane[3]) // 2, 12)
+        time.sleep(0.5)
         st.until(lambda: st.click_ctrl(_form(st)[1][name]), checked, f"select {name}", wait=1.5)
         time.sleep(0.6)
 

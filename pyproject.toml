@@ -1,6 +1,6 @@
 [project]
 name = "dji-avata360-mcp"
-version = "0.3.0"
+version = "0.4.0"
 description = "Unofficial MCP server: let an AI agent edit DJI Avata 360 panoramic video through DJI Studio"
 readme = "README.md"
 license = "MIT"
@@ -39,3 +39,11 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/dji360"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

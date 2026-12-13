@@ -120,8 +120,8 @@ def find(path: str, sights: list[follow.Sighting] | None = None, count: int = 8)
                     kind = "orbit"
             add(kind, t[a] - 0.5, t[b] + 0.5, 0.5 * _norm(abs(swing), 60, 200) + 0.3 * steady
                 + 0.2 * _norm(float(np.median(speed[seg] * np.abs(turn[seg]))), 1, 6),
-                swing_deg=round(swing), radius_m=round(float(np.median(radius))),
-                turning="left" if swing > 0 else "right")
+                swing_deg=round(abs(swing)), radius_m=round(float(np.median(radius))),
+                turning="right" if swing > 0 else "left")  # compass course: growing = clockwise
     for a, b in _runs(climb < -2.0, 1.0):
         drop = height[a] - height[b]
         add("dive", t[a] - 1, min(t[b] + 1, t[a] + 7), 0.6 * _norm(-climb[a:b + 1].min(), 2, 8) + 0.4 * _norm(drop, 5, 40),

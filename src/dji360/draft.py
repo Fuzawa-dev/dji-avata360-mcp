@@ -47,11 +47,19 @@ def dump_signed(data: dict) -> str:
     return '{"signature":"%s","signature_method":"crc32","data":%s}' % (format(zlib.crc32(s.encode("utf-8")), "08x"), s)
 
 
-def studio_running() -> bool:
-    for p in psutil.process_iter(["name"]):
+def studio_processes() -> list[psutil.Process]:
+    """The DJI Studio editor itself. Its helpers run the same exe with --type=..., such as the quick look that
+    previews .OSV files in Explorer; they have no window and keep no project open."""
+    found = []
+    for p in psutil.process_iter(["name", "cmdline"]):
         if (p.info.get("name") or "").lower() == "dji studio.exe":
-            return True
-    return False
+            if not any(a.startswith("--type=") for a in (p.info.get("cmdline") or [])):
+                found.append(p)
+    return found
+
+
+def studio_running() -> bool:
+    return bool(studio_processes())
 
 
 def open_project_ids() -> list[int]:

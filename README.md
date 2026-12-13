@@ -23,7 +23,7 @@ Agent 会：
 
 ### 锁定主体
 
-绕着灯塔、礁石、房子这类**不会动的**东西飞的时候，Agent 只要在三个以上的时刻认出它在哪，就能结合飞行数据算出它的位置，让镜头全程对准它。跟 Agent 说“全程锁定灯塔”就行。
+绕着灯塔、礁石、房子这类**不会动的**东西飞的时候，Agent 只要在某一时刻指出它在哪，`track_subject` 就会在画面里自动追踪它，再用飞行数据核对，算出它在整段里的位置，让镜头全程对准它。被遮挡、追丢的时段会标出来，还会给一张核对图。跟 Agent 说“全程锁定灯塔”就行。
 
 不适合拍移动的人和车。无人机悬停不动，或素材里没有 GPS 数据时，镜头只会在你标记的几个位置之间平滑过渡。
 
@@ -96,6 +96,7 @@ claude mcp add --scope user dji-avata360 -- dji-avata360-mcp
 | `preview_views` | 预览指定角度的画面 |
 | `preview_path` | 预览一段运镜或锁定主体的镜头 |
 | `find_moments` | 从飞行数据里找精彩片段 |
+| `track_subject` | 指出主体一次，自动追踪它在整段里的位置 |
 | `render_draft` | 用 ffmpeg 快速渲染小样 |
 | `dji_list_projects` | 列出 DJI Studio 的项目 |
 | `dji_read_project` | 读取项目的时间线和关键帧 |
@@ -121,12 +122,19 @@ claude mcp add --scope user dji-avata360 -- dji-avata360-mcp
 
 ## 测试情况
 
-作者只在一台电脑上测过：Windows 10、DJI Studio 1.0.0.30440 和 1.2.46.36626、4K 屏 250% 缩放、Avata 360 的 D-Log M 素材。以下情况还没测：
+作者只在一台电脑上测过：Windows 10、DJI Studio 1.0.0.30440 和 1.2.46.36626、4K 屏 250% 缩放、Avata 360 的 D-Log M 素材。横版、竖版、360° 全景导出和修改分辨率、帧率都测过。以下情况还没测：
 
 - 其他屏幕缩放、窗口大小和 Windows 版本
-- DJI Studio 没开时自动启动
 - 项目多到首页要滚动才能找到
 - 普通色彩（非 D-Log M）的素材
+
+代码改动可以用自动测试检查，不需要素材和 DJI Studio：
+
+```powershell
+uv run pytest
+```
+
+设置环境变量 `DJI360_TEST_OSV` 指向一个 OSV 文件，还会多跑几项读取真实素材的检查。
 
 遇到问题欢迎提 [Issue](https://github.com/Fuzawa-dev/dji-avata360-mcp/issues)，附上 DJI Studio 的版本和报错。
 
