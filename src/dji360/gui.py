@@ -212,14 +212,44 @@ class Studio:
         return sorted(ts, key=lambda k: int(re.sub(r"\D", "", k.AutomationId) or 0))
 
     # -- acting
+    def message_box(self) -> int | None:
+        """A plain Windows dialog of DJI Studio. While one is up, its own windows ignore every click."""
+        pid, h = w.DWORD(), None
+        _user32.GetWindowThreadProcessId(self.hwnd, ctypes.byref(pid))
+        while h := _user32.FindWindowExW(None, h, "#32770", None):
+            owner = w.DWORD()
+            _user32.GetWindowThreadProcessId(h, ctypes.byref(owner))
+            if owner.value == pid.value and _user32.IsWindowVisible(h):
+                return h
+        return None
+
+    def _clear_message_box(self) -> None:
+        box = self.message_box()
+        if box is None:
+            return
+        name = ctypes.create_unicode_buffer(200)
+        _user32.GetWindowTextW(box, name, 200)
+        later = _user32.GetDlgItem(box, 101)
+        if later and name.value in ("软件更新", "Software Update"):  # "remind me later": installs and skips nothing
+            _user32.PostMessageW(later, 0x00F5, 0, 0)  # BM_CLICK
+            end = time.time() + 5
+            while time.time() < end:
+                time.sleep(0.2)
+                if self.message_box() is None:
+                    time.sleep(0.5)
+                    return
+        raise StudioError(f"DJI Studio is showing a window ('{name.value}') that blocks everything else. "
+                          "Answer it in DJI Studio, then try again")
+
     def _target(self) -> int:
         """The window that takes clicks and keys."""
+        self._clear_message_box()
         over = self.overlay()
         if over is None:
             return self.hwnd
-        if _user32.GetWindowLongW(over, -20) & 0x20:  # WS_EX_TRANSPARENT
-            # DJI Studio sometimes leaves the overlay click-through; clicking the window behind it makes it solid
-            # again. With a dialog up, the export button there does nothing.
+        if self._click_through(over):
+            # clicking the window behind it can make the overlay solid again. With a dialog up, the export button
+            # there does nothing.
             button = self.by_id("appBar_exportRectangle")
             if button is not None:
                 a, b, c, d = self.rel(button)
@@ -227,23 +257,60 @@ class Studio:
                 time.sleep(0.3)
         return over
 
-    def _send(self, hwnd: int, x: int, y: int, down: int = 0x0201, up: int = 0x0202, key: int = 1,
-              hover: float = 0.08) -> None:
+    @staticmethod
+    def _click_through(hwnd: int) -> bool:
+        return bool(_user32.GetWindowLongW(hwnd, -20) & 0x20)  # WS_EX_TRANSPARENT
+
+    @contextmanager
+    def _pointer(self, hwnd: int, x: int, y: int):
+        """Lend the mouse pointer to a click at (x, y) for a moment, if the click would not count without it.
+
+        At every mouse message DJI Studio looks where the real pointer is. While that is not over the dialog, it
+        makes the overlay click-through and the message is lost. The pointer goes back to where it was."""
+        if hwnd == self.hwnd or not self._click_through(hwnd):
+            yield
+            return
+        was, (x0, y0, _, _) = w.POINT(), self.rect()
+        _user32.GetCursorPos(ctypes.byref(was))
+        try:
+            for dx in (-12, 0, 4):  # it takes a movement over the window, not just being there
+                _user32.SetCursorPos(x0 + int(x) + dx, y0 + int(y))
+                self._post_move(self.hwnd, x + dx, y)
+                end = time.time() + 0.15
+                while self._click_through(hwnd) and time.time() < end:
+                    time.sleep(0.005)
+                if not self._click_through(hwnd):
+                    break
+            yield
+            time.sleep(0.1)
+        finally:
+            _user32.SetCursorPos(was.x, was.y)
+
+    def _post_move(self, hwnd: int, x: int, y: int) -> int:
         x0, y0, _, _ = self.rect()
         p = w.POINT(x0 + int(x), y0 + int(y))
         _user32.ScreenToClient(hwnd, ctypes.byref(p))
         at = ((p.y & 0xFFFF) << 16) | (p.x & 0xFFFF)
         _user32.PostMessageW(hwnd, 0x0200, 0, at)
+        return at
+
+    def _send(self, hwnd: int, x: int, y: int, down: int = 0x0201, up: int = 0x0202, key: int = 1,
+              hover: float = 0.08) -> None:
+        at = self._post_move(hwnd, x, y)
         time.sleep(hover)
         _user32.PostMessageW(hwnd, down, key, at)
         time.sleep(0.06)
         _user32.PostMessageW(hwnd, up, 0, at)
 
     def click(self, x: int, y: int) -> None:
-        self._send(self._target(), x, y)
+        hwnd = self._target()
+        with self._pointer(hwnd, x, y):
+            self._send(hwnd, x, y)
 
     def right_click(self, x: int, y: int) -> None:
-        self._send(self._target(), x, y, 0x0204, 0x0205, 2, 0.15)
+        hwnd = self._target()
+        with self._pointer(hwnd, x, y):
+            self._send(hwnd, x, y, 0x0204, 0x0205, 2, 0.15)
 
     def type_text(self, text: str) -> None:
         hwnd = self._target()
@@ -265,7 +332,9 @@ class Studio:
         x0, y0, _, _ = self.rect()
         wp = ((notches * 120) & 0xFFFF) << 16
         lp = (((y0 + int(y)) & 0xFFFF) << 16) | ((x0 + int(x)) & 0xFFFF)
-        _user32.PostMessageW(self._target(), 0x020A, wp, lp)
+        hwnd = self._target()
+        with self._pointer(hwnd, x, y):
+            _user32.PostMessageW(hwnd, 0x020A, wp, lp)
 
     def until(self, act: Callable[[], None], done: Callable[[], bool], what: str, tries: int = 6,
               wait: float = 2.0) -> None:
@@ -745,7 +814,10 @@ def start_export(st: Studio, pid: int, name: str | None, panorama: bool, resolut
         before = {j["job"] for j in export_jobs(20)}
         st.until(lambda: st.click_ctrl(_confirm(st)[1]), lambda: not _export_open(st), "start the export", wait=5)
     except Exception:
-        cancel_export_dialog(st)
+        try:
+            cancel_export_dialog(st)
+        except StudioError:
+            pass  # what went wrong first is what matters
         raise
     end = time.time() + 20
     while time.time() < end:

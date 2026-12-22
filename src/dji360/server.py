@@ -19,7 +19,7 @@ Edit DJI Avata 360 (.OSV) 360° footage. DJI Studio renders the final video; thi
 footage, design camera moves, write them into a DJI Studio project and drive DJI Studio's export.
 
 Angles everywhere use DJI Studio's 自由视角 numbers, so they can be copied between tools:
-  yaw   degrees, 0 = aircraft heading when the file started recording, + turns LEFT, - turns RIGHT
+  yaw   degrees, 0 = where the camera pointed when the file started recording, + turns LEFT, - turns RIGHT
   pitch degrees, + looks up;  roll degrees
   fov   视场角, the frame's vertical extent (DJI default 60; 80-100 = wide, 40 = tele)
   distortion 0 = rectilinear .. 1 = stereographic/fisheye look (DJI default 1.0)
@@ -28,7 +28,7 @@ for a move with more than two keyframes set smooth=true on the clip.
 
 Typical flow:
  1. list_footage -> panorama_sheet (find subjects: read their yaw/pitch off the labelled grid)
-    -> find_moments for the stretches worth cutting (passes, orbits, turns, dives, low fast runs)
+    -> find_moments for the stretches worth cutting (passes, orbits, turns, dives, low fast runs, long steady runs)
  2. preview_views / preview_path to check framing and moves (these match DJI Studio's render)
     To hold a fixed subject (lighthouse, rock, house) in frame while the aircraft flies past it, do not guess
     keyframes: mark it once (its yaw/pitch at a moment where it is clearly visible) with track_subject, check the
@@ -43,7 +43,9 @@ Between keyframes the camera takes the short way round; add keyframes in between
 DJI Studio is driven in the background. If a step reports that the mouse pointer rests on its window, ask
 the user to move it. A clip's `transition` (whip, planet, roll) moves the camera across the cut to the next
 clip; the cut itself stays hard. Music, titles and DJI Studio's own transition effects are added in DJI Studio.
-Previews of D-Log M footage use DJI Studio's own LUT; only the stitching is approximate.
+Previews use the lens calibration in the file and, for D-Log M, DJI Studio's own LUT: directions are within about
+half a degree of DJI Studio's render. Things a few metres away can still look doubled or broken where the two
+lenses meet; DJI Studio's stitching hides that better.
 """
 
 mcp = MCPServer("dji-avata360", instructions=INSTRUCTIONS, version=version("dji-avata360-mcp"))
@@ -80,12 +82,13 @@ def _img(im) -> Image:
 def list_footage(folder: str, recursive: bool = False) -> str:
     """List DJI Avata 360 .OSV files in a folder: duration, recording time, colour mode, proxy (.LRF)."""
     items = []
-    for i in media.list_osv(folder, recursive):
+    good, bad = media.list_osv(folder, recursive)
+    for i in good:
         d = i.as_dict()
         d["duration"] = round(d["duration"], 2)
         d["fps"] = round(d["fps"], 3)
         items.append(d)
-    return _json({"folder": folder, "count": len(items), "files": items})
+    return _json({"folder": folder, "count": len(items), "files": items, **({"unreadable": bad} if bad else {})})
 
 
 @tool
@@ -110,7 +113,7 @@ def panorama_sheet(file: str, times: list[float] | None = None, count: int = 4,
 @tool
 def find_moments(file: str, sightings: list[Sighting] | None = None, count: int = 8) -> list:
     """Stretches of a flight worth cutting, found from the recorded flight path: close passes of a subject, orbits,
-    hard turns, dives, climbs, low fast runs and hovers, each with in/out points (seconds into the file), numbers
+    hard turns, dives, climbs, low fast runs, long steady runs and hovers, each with in/out points (seconds into the file), numbers
     and a suggested way to frame it, plus a top-down map of the flight.
 
     Give 3 or more `sightings` of a fixed subject (as for follow) to find the passes and orbits around it.
@@ -237,7 +240,16 @@ def dji_list_projects() -> str:
 
 @tool
 def dji_read_project(project_id: int) -> str:
-    """Timeline of a DJI Studio project: clips, source in/out, view mode, keyframes (DJI angles)."""
+    """Timeline of a DJI Studio project: clips, source in/out, view mode, keyframes (DJI angles).
+
+    Projects made with an older DJI Studio (format "legacy") can be read too, but not written."""
+    old = draft.legacy_file(project_id)
+    if old and not draft.draft_dir(project_id).is_dir():
+        doc = json.loads(old.read_text(encoding="utf-8"))
+        return _json({"project": project_id, "draft": str(old), "format": "legacy, read only",
+                      "note": "angles as stored by the older DJI Studio; whether its yaw starts at the same heading "
+                              "as today's has not been checked, so look at a preview before reusing them",
+                      **draft.summarize_legacy(doc)})
     path, doc = draft.load(project_id)
     return _json({"project": project_id, "draft": str(path), **draft.summarize(doc)})
 

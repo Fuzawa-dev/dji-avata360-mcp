@@ -38,9 +38,10 @@ def world_equirect(path: str, t: float, width: int = 2048, boost: bool | None = 
                    prefer_proxy: bool = True) -> np.ndarray:
     """Level, heading-locked equirect (RGB). Centre column = DJI yaw 0; DJI yaw +90 is a quarter to the left."""
     lens = 960 if prefer_proxy and media.sidecar(path, ".LRF") else min(1920, max(960, width // 2))
-    raw = media.dual_fisheye_frame(path, t, prefer_proxy=prefer_proxy, lens=lens)
     att = telemetry.Attitude.of(path)
-    maps = P.world_equirect_maps(att.cam_matrix(t), att.ref_heading, width, raw.shape[1], raw.shape[0])
+    raw, t = media.dual_fisheye_frame(path, t, prefer_proxy=prefer_proxy, lens=lens, lag=att.lag)
+    maps = P.world_equirect_maps(att.cam_matrix(t), att.ref_heading, width, raw.shape[1], raw.shape[0], att.rig,
+                                 att.body_rate(t))
     eq = P.remap_dual(raw, maps)
     if boost is None:
         boost = color.is_log(path)

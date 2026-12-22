@@ -1,7 +1,10 @@
 """Per-frame attitude from the Avata 360's djmd ("CAM meta") protobuf stream.
 
 Field paths were mapped by decoding the wire format without a schema:
-  /3/3/2/1/3/{1..4}  camera attitude quaternion samples (w, x, y, z), ~66 per frame
+  /2/5/{4,3}         front and back lens: focal length, centre, distortion, mounting angle (first packet only)
+  /3/1/2             the camera's clock, microseconds
+  /3/3/2/1/3/{1..4}  camera attitude quaternion samples (w, x, y, z), 4000 a second, ~67 per 60 fps frame
+  /3/3/2/2/3/{1..4}  the same for the frame before, which a 30 fps proxy leaves out
   /3/4/14/4/{1..4}   aircraft attitude quaternion (w, x, y, z), one per frame
   /3/4/4/1/{2,3}     latitude, longitude (double), updated 10 times a second
   /3/4/5/1           height above takeoff, millimetres (float)
@@ -11,10 +14,11 @@ from __future__ import annotations
 import json
 import math
 import struct
+from dataclasses import replace
 
 import numpy as np
 
-from . import media
+from . import media, projection as P
 
 
 def _varint(b: bytes, i: int) -> tuple[int, int]:
@@ -61,13 +65,16 @@ def _sub(b: bytes, *path: int) -> list[bytes]:
 
 
 def _quat(msg: bytes) -> tuple[float, float, float, float] | None:
+    if len(msg) == 20 and msg[0] == 0x0D and msg[5] == 0x15 and msg[10] == 0x1D and msg[15] == 0x25:
+        return struct.unpack("<xfxfxfxf", msg)
     vals = {f: struct.unpack("<f", v)[0] for f, wt, v in _fields(msg) if wt == 5 and f in (1, 2, 3, 4)}
     if len(vals) == 4:
         return vals[1], vals[2], vals[3], vals[4]
     return None
 
 
-def _packets(path: str) -> tuple[list[float], list[bytes]]:
+def _packets(path: str, first: bool = False) -> tuple[list[float], list[bytes]]:
+    """Times and contents of the metadata packets of a recording, or only the first one."""
     path = media.norm(path)
     r = media.run([media.FFPROBE, "-v", "error", "-select_streams", "d", "-show_entries",
                    "stream=index,codec_tag_string", "-of", "json", path], 60)
@@ -75,12 +82,14 @@ def _packets(path: str) -> tuple[list[float], list[bytes]]:
     if not streams:
         raise RuntimeError("no djmd metadata stream")
     idx = streams[0]
-    r = media.run([media.FFPROBE, "-v", "error", "-select_streams", str(idx), "-show_entries",
+    r = media.run([media.FFPROBE, "-v", "error", "-select_streams", str(idx),
+                   *(("-read_intervals", "%+#1") if first else ()), "-show_entries",
                    "packet=pts_time,size", "-of", "csv=p=0", path], 120)
-    rows = [l.split(",") for l in r.stdout.splitlines() if l.strip()]
+    rows = [l.split(",")[:2] for l in r.stdout.splitlines() if l.strip()][:1 if first else None]
     times = [float(a) for a, _ in rows]
     sizes = [int(b) for _, b in rows]
-    raw = media.run([media.FFMPEG, "-v", "error", "-i", path, "-map", f"0:{idx}", "-c", "copy", "-f", "data", "-"],
+    raw = media.run([media.FFMPEG, "-v", "error", "-i", path, "-map", f"0:{idx}",
+                     *(("-frames:d", "1") if first else ()), "-c", "copy", "-f", "data", "-"],
                     300, binary=True).stdout
     out, o = [], 0
     for s in sizes:
@@ -88,25 +97,97 @@ def _packets(path: str) -> tuple[list[float], list[bytes]]:
     return times, out
 
 
+def _numbers(msg: bytes) -> dict[int, float]:
+    return {f: struct.unpack("<f", v)[0] for f, wt, v in _fields(msg) if wt == 5}
+
+
+def _settled(front: np.ndarray, back: np.ndarray, yaw_front: float, yaw_back: float) -> np.ndarray:
+    """The back lens's mounting with the camera's own small correction for this recording.
+
+    The mounting quaternions are the factory's and never change. Next to them are angles which the camera updates:
+    how far the back lens is turned against the front one. The difference between the two is the correction."""
+    turn = lambda m: (m[1, 0] - m[0, 1]) / 2  # small turn about the body's down axis
+    factory = turn(front) - turn(back @ np.diag([-1.0, -1.0, 1.0]))
+    now = math.radians((yaw_back - yaw_front) % 360 - 180)
+    d = now - factory
+    if abs(d) > math.radians(2):  # not the angles we take them for
+        return back
+    return np.array([[math.cos(d), math.sin(d), 0], [-math.sin(d), math.cos(d), 0], [0, 0, 1]]) @ back
+
+
+def _rig(packet: bytes) -> P.Rig | None:
+    """Both lenses' calibration from the first packet of a recording; None if it is not there."""
+    lenses, yaws = [], []
+    try:
+        for tag in (4, 3):  # front, back
+            m = _sub(packet, 2, 5, tag)[0]
+            n, p, q = _numbers(m), _sub(m, 20), _quat(_sub(m, 26)[0])
+            lens = P.Lens(f=(n[1], n[2]), c=(n[3], n[4]), k=(n[5], n[6], n[7], n[8], n[15]),
+                          p=struct.unpack("<2f", p[0]) if p and len(p[0]) == 8 else (0.0, 0.0),
+                          mount=quat_to_mat(q), size=n[10])
+            if not (0.2 < lens.f[0] / lens.size < 0.4 and abs(lens.c[0] / lens.size - 0.5) < 0.05):
+                return None
+            lenses.append(lens)
+            yaws.append(n[12])
+        front, back = lenses
+        return P.Rig(front, replace(back, mount=_settled(front.mount, back.mount, *yaws)))
+    except (ValueError, IndexError, KeyError, TypeError, ZeroDivisionError, struct.error):
+        return None
+
+
+def _clock(packet: bytes) -> int | None:
+    """The camera's own clock, microseconds."""
+    try:
+        return next((v for m in _sub(packet, 3, 1) for f, wt, v in _fields(m) if f == 2 and wt == 0), None)
+    except (ValueError, IndexError):
+        return None
+
+
+def _proxy_lag(packet: bytes, original: str) -> float:
+    """Seconds by which the picture in a proxy frame is later in the original than the frame's own time says.
+
+    A 30 fps proxy of a 60 fps recording holds every second frame, the even ones or the odd ones."""
+    try:
+        a, b = _clock(packet), _clock(_packets(original, first=True)[1][0])
+    except (RuntimeError, IndexError):
+        return 0.0
+    lag = (a - b) / 1e6 if a is not None and b is not None else 0.0
+    return lag if 0 <= lag < 0.1 else 0.0
+
+
+SAMPLE_STEP = 22  # of the 4000 attitude samples a second, one in 22 is kept
+
+
 def attitude_series(path: str) -> dict:
-    """Per-frame camera and aircraft quaternions (w,x,y,z) for an OSV or LRF."""
+    """Attitude and position over one recording, with times in the original's timeline.
+
+    Each packet holds the camera attitude samples of its frame's interval, first to last without a gap; a proxy's
+    packet has those of the skipped frame before it as well.
+    """
     src = media.sidecar(path, ".LRF") if path.lower().endswith(".osv") else None
     times, pkts = _packets(src or path)
-    cam, ac, t_ok, gps = [], [], [], []
+    lag = _proxy_lag(pkts[0], path) if src and pkts else 0.0
+    frame = float(np.median(np.diff(times[:200]))) if len(times) > 1 else 1 / 30
+    blocks, ac, t_ac, gps = [], [], [], []
     for t, p in zip(times, pkts):
         try:
-            cs = _sub(p, 3, 3, 2, 1, 3)
-            q_c = _quat(cs[len(cs) // 2]) if cs else None
+            own, skipped = _sub(p, 3, 3, 2, 1, 3), _sub(p, 3, 3, 2, 2, 3)
+            both = len(skipped) > 0.8 * len(own) and len(times) > 1 and len(own) * 1.5 * 0.00025 < frame
+            span = frame / 2 if both else frame
+            for start, samples in ((t + lag - span, skipped if both else []), (t + lag, own)):
+                blocks += [(start + span * j / len(samples), samples[j]) for j in range(0, len(samples), SAMPLE_STEP)]
             qa = _sub(p, 3, 4, 14, 4)
             q_a = _quat(qa[0]) if qa else None
         except (ValueError, IndexError):
             continue
-        if q_c and q_a:
-            cam.append(q_c); ac.append(q_a); t_ok.append(t)
+        if q_a:
+            ac.append(q_a); t_ac.append(t + lag)
         fix = _position(p)
         if fix:
-            gps.append((t, *fix))
-    return {"t": np.array(t_ok), "cam": np.array(cam), "aircraft": np.array(ac), "gps": np.array(gps)}
+            gps.append((t + lag, *fix))
+    cam = [(t, *q) for t, q in ((t, _quat(m)) for t, m in blocks) if q]
+    return {"cam": np.array(cam).reshape(-1, 5), "t": np.array(t_ac), "aircraft": np.array(ac), "gps": np.array(gps),
+            "lag": lag, "rig": _rig(pkts[0]) if pkts else None}
 
 
 def _position(p: bytes) -> tuple[float, float, float] | None:
@@ -140,17 +221,24 @@ def heading_deg(q) -> float:
 
 
 class Attitude:
-    """Camera attitude lookup for one clip, cached per file."""
+    """Camera attitude lookup for one clip, cached per file. Times are frame times in the original (.OSV)."""
 
     _cache: dict[str, "Attitude"] = {}
 
     def __init__(self, path: str):
         s = attitude_series(path)
-        self.t = s["t"]
-        self.cam = s["cam"]
-        self.ref_heading = heading_deg(s["aircraft"][0]) if len(s["aircraft"]) else 0.0
-        self.aircraft = s["aircraft"]
-        self.gps = s["gps"]
+        self.t, self.aircraft, self.gps = s["t"], s["aircraft"], s["gps"]
+        self.lag: float = s["lag"]  # see _proxy_lag
+        self.rig: P.Rig | None = s["rig"]
+        if not len(s["cam"]):
+            raise RuntimeError("no camera attitude in this file")
+        cam = s["cam"][np.argsort(s["cam"][:, 0], kind="stable")]
+        self._tq, q = cam[:, 0], cam[:, 1:]
+        flip = np.cumprod(np.where(np.sum(q[1:] * q[:-1], axis=1) < 0, -1.0, 1.0))  # q and -q are the same attitude
+        self._q = q * np.r_[1.0, flip][:, None]
+        # DJI Studio's yaw 0: where the camera (its "down" axis, level in flight) pointed at the very start
+        R = quat_to_mat(self._quat_at(0.0))
+        self.ref_heading = float(np.degrees(np.arctan2(R[1, 2], R[0, 2])))
 
     @classmethod
     def of(cls, path: str) -> "Attitude":
@@ -159,13 +247,41 @@ class Attitude:
             cls._cache[key] = cls(path)
         return cls._cache[key]
 
+    def _quat_at(self, t: float) -> np.ndarray:
+        return np.array([np.interp(t, self._tq, self._q[:, i]) for i in range(4)])
+
     def cam_matrix(self, t: float) -> np.ndarray:
-        i = int(np.clip(np.searchsorted(self.t, t), 0, len(self.t) - 1))
-        return quat_to_mat(self.cam[i])
+        """Camera body (x along the front lens, y right, z down) to north-east-down, for the frame at time t, at the
+        moment its middle row was read."""
+        return quat_to_mat(self._quat_at(t + P.MID_FRAME))
+
+    def body_rate(self, t: float) -> np.ndarray:
+        """How fast the camera turned while the frame at time t was read, radians a second about its own axes."""
+        half = P.READOUT / 2
+        a, b = self._quat_at(t + P.MID_FRAME - half), self._quat_at(t + P.MID_FRAME + half)
+        w = a[0] * b[1:] - b[0] * a[1:] - np.cross(a[1:], b[1:])  # vector part of conj(a) * b
+        return 2 * w / (np.linalg.norm(a) * np.linalg.norm(b)) / P.READOUT
 
     def heading(self, t: float) -> float:
         i = int(np.clip(np.searchsorted(self.t, t), 0, len(self.t) - 1))
         return heading_deg(self.aircraft[i])
+
+
+def bridge_jumps(t: np.ndarray, xy: np.ndarray, limit: float = 1.5) -> tuple[np.ndarray, list[float]]:
+    """Take sudden shifts out of a series of position fixes; returns the new positions and when the shifts were.
+
+    Now and then the aircraft corrects its idea of where it is: the position moves by up to tens of metres between
+    two fixes and stays there, while the speed before and after is the same. Such a step is replaced by the usual
+    step at that point of the flight. `limit` is in metres; at top speed the aircraft covers 1.8 m between fixes."""
+    if len(t) < 5:
+        return xy, []
+    step = np.diff(xy, axis=0)
+    around = np.pad(step, ((5, 5), (0, 0)), mode="edge")
+    usual = np.median(np.lib.stride_tricks.sliding_window_view(around, 11, axis=0), axis=-1)
+    usual = usual * np.maximum(1, np.round(np.diff(t) / 0.1))[:, None]  # a fix may be missing
+    bad = np.hypot(*(step - usual).T) > limit
+    step = np.where(bad[:, None], usual, step)
+    return np.vstack([xy[:1], xy[0] + np.cumsum(step, axis=0)]), [round(float(x), 1) for x in t[1:][bad]]
 
 
 class FlightPath:
@@ -184,7 +300,8 @@ class FlightPath:
         def smooth(ft, v):
             return np.convolve(np.pad(np.interp(self.t, ft, v), 9, mode="edge"), k, "valid")
 
-        self.pos = np.column_stack([smooth(t[new], north[new]), smooth(t[new], east[new]), smooth(t, gps[:, 3])])
+        xy, self.jumps = bridge_jumps(t[new], np.column_stack([north[new], east[new]]))
+        self.pos = np.column_stack([smooth(t[new], xy[:, 0]), smooth(t[new], xy[:, 1]), smooth(t, gps[:, 3])])
         self._att = att
 
     @classmethod

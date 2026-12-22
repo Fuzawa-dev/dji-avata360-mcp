@@ -41,7 +41,7 @@ def footage_renderer(path: str) -> Render:
 
     def render(raw: np.ndarray, t: float, yaw: float, pitch: float) -> np.ndarray:
         maps = P.view_lens_maps(P.View(yaw, pitch, 0, FOV, 0), att.cam_matrix(t), att.ref_heading, SIZE, SIZE,
-                                raw.shape[1], raw.shape[0])
+                                raw.shape[1], raw.shape[0], att.rig, att.body_rate(t))
         return clahe.apply(cv2.cvtColor(P.remap_dual(raw, maps), cv2.COLOR_RGB2GRAY))
 
     return render
@@ -214,8 +214,9 @@ def track(path: str, t0: float, yaw0: float, pitch0: float, start: float, end: f
     if not start <= t0 <= end:
         raise ValueError(f"the mark's time {t0:g} is outside {start:g}-{end:g}")
     render = render or footage_renderer(path)
-    frames = frames or (lambda a, b, backward: media.dual_fisheye_frames(path, a, b, STEP, backward=backward))
     att = telemetry.Attitude.of(path) if path else None
+    frames = frames or (lambda a, b, backward: media.dual_fisheye_frames(path, a, b, STEP, backward=backward,
+                                                                         lag=att.lag))
     flight = telemetry.FlightPath.of(path) if path else None
     ref = att.ref_heading if att else 0.0
 

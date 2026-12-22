@@ -57,3 +57,11 @@ def test_moments_do_not_overlap_much(fake_file):
     for a, b in zip(found, found[1:]):
         overlap = min(a["out"], b["out"]) - max(a["in"], b["in"])
         assert overlap < 0.3 * min(a["out"] - a["in"], b["out"] - b["in"]) + 1e-9
+
+
+def test_a_long_steady_run_is_a_cruise(fake_file):
+    fake_file(flight_with([(70, 9, 0, 0), (8, 8, 25, 0), (4, 1, 0, 0)]))
+    out = moments.find("x.OSV")
+    runs = [m for m in out["moments"] if m["type"] == "cruise"]
+    assert runs and all(8 <= m["out"] - m["in"] <= 34 for m in runs)
+    assert len(runs) <= max(2, 8 // 3) and any(m["type"] == "turn" for m in out["moments"])

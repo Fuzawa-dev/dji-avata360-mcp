@@ -42,7 +42,7 @@ Add `bank` to lean the horizon into turns like an FPV drone. Horizontal and vert
 
 ### Finding moments
 
-`find_moments` reads the flight data and finds stretches worth cutting: close passes of a subject, orbits, hard turns, dives, climbs, low fast runs and hovers. Each comes with in/out points, numbers and a suggested way to frame it, plus a top-down map of the flight. Tell it where the subject is to find the passes and orbits around it.
+`find_moments` reads the flight data and finds stretches worth cutting: close passes of a subject, orbits, hard turns, dives, climbs, low fast runs, long steady runs and hovers. Each comes with in/out points, numbers and a suggested way to frame it, plus a top-down map of the flight. Tell it where the subject is to find the passes and orbits around it.
 
 ### Camera transitions
 
@@ -91,7 +91,7 @@ Update with `uv tool upgrade dji-avata360-mcp`, remove with `uv tool uninstall d
 
 | Tool | Purpose |
 |---|---|
-| `list_footage` | List the OSV files in a folder |
+| `list_footage` | List the OSV files in a folder; damaged files are listed separately |
 | `panorama_sheet` | Panoramas with an angle grid, for finding subjects |
 | `preview_views` | Preview the picture at given angles |
 | `preview_path` | Preview a camera move or a shot that follows a subject |
@@ -99,7 +99,7 @@ Update with `uv tool upgrade dji-avata360-mcp`, remove with `uv tool uninstall d
 | `track_subject` | Point out a subject once and find it through the rest of the footage |
 | `render_draft` | Render a quick draft with ffmpeg |
 | `dji_list_projects` | List DJI Studio projects |
-| `dji_read_project` | Read a project's timeline and keyframes |
+| `dji_read_project` | Read a project's timeline and keyframes (projects from older DJI Studio versions can be read, not written) |
 | `dji_new_project` | Create a project |
 | `dji_write_timeline` | Write the timeline: clips, keyframes, subject following, shot styles, transitions, LUT, aspect ratio |
 | `dji_open_project` / `dji_close_project` | Open or close a project |
@@ -110,10 +110,12 @@ Update with `uv tool upgrade dji-avata360-mcp`, remove with `uv tool uninstall d
 ## Good to know
 
 - **Keep the mouse pointer off the DJI Studio window while the agent works**, or background clicks may fail. The window can be covered or minimized.
+- While export options are being set, DJI Studio's dialog sometimes only reacts to the real mouse. The pointer is then borrowed for less than half a second and put back.
+- If DJI Studio shows its software update prompt, the server chooses "remind me later": nothing is installed or skipped. For any other pop-up it stops and leaves the answer to you.
 - `dji_write_timeline` **replaces the project's main video track**. The old draft is first backed up to `%LOCALAPPDATA%\dji-avata360-mcp\backups`.
 - Transitions are camera moves; the cut itself is still a hard cut. Add music, titles and DJI Studio's own transition effects in DJI Studio.
 - Heights in found moments are relative to the takeoff point, not to the ground or water below.
-- Previews and drafts use DJI Studio's own D-Log M LUT, so their color is close to the final video. Their stitching is approximate.
+- Previews and drafts are stitched with the lens calibration stored in the footage and use DJI Studio's own D-Log M LUT, so framing and color are close to the final video. Things within a few metres of the drone can look doubled or broken where the two lenses meet; the export is what counts.
 - DJI Studio remembers the export settings the agent picks and uses them as the new defaults.
 
 ### Restoring a backup
@@ -122,11 +124,15 @@ Close the project in DJI Studio, then replace the whole folder `%LOCALAPPDATA%\D
 
 ## Tested on
 
-One computer only: Windows 10, DJI Studio 1.0.0.30440 and 1.2.46.36626, a 4K screen at 250% scaling, and D-Log M footage from an Avata 360. Horizontal, vertical and 360° panorama exports were tested, at several resolutions and frame rates. Not tested yet:
+One computer only: Windows 10, DJI Studio 1.0.0.30440 and 1.2.46.36626, a 4K screen at 250% scaling, and footage from a single Avata 360 (normal color and D-Log M, 30 and 60 fps). Horizontal, vertical and 360° panorama exports were tested, at several resolutions and frame rates.
+
+The previews were measured against panoramas exported by DJI Studio. On 13 clips that were not used for calibrating the lens model, the median error in direction was 0.02-0.35 degrees (1.2-2.3 in version 0.4.0).
+
+Not tested yet:
 
 - Other screen scaling, window sizes and Windows versions
 - So many projects that the home page has to scroll
-- Footage in the normal color mode (not D-Log M)
+- Footage from other Avata 360 units (the lens calibration is read from the footage, which was only verified with one unit)
 
 Changes to the code can be checked with the automated tests, which need neither footage nor DJI Studio:
 

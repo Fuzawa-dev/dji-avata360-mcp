@@ -21,6 +21,8 @@ SUGGEST = {
     "dive": "look down the dive (pitch -20 to -40), widen the view to 90-100 and add bank",
     "climb": "tilt down onto the scene below as it opens up, or end on a tiny planet (pitch -90, fov 120-130)",
     "low_fast": "look ahead or off to the side at the nearby ground or water with a wide view (85-100)",
+    "cruise": "one long take: let the aircraft carry the move and pan slowly to the side or back along the way, then "
+              "end on a look back or a tiny planet",
     "hover": "slow pan or a tiny planet spin; a good place for a planet transition",
 }
 
@@ -138,6 +140,13 @@ def find(path: str, sights: list[follow.Sighting] | None = None, count: int = 8)
                 + 0.4 * _norm(np.percentile(height[flying], 30) - height[a:b + 1].mean(), 0, 15),
                 speed_m_per_s=round(float(speed[a:b + 1].mean()), 1),
                 height_m=round(float(height[a:b + 1].mean()), 1))
+    steady = (speed > 3) & (np.abs(turn) < 0.15) & (np.abs(climb) < 1.2)
+    for a0, b0 in _runs(steady, 8.0):
+        cuts = np.linspace(a0, b0, math.ceil((b0 - a0) * DT / 32) + 1).astype(int)  # takes of 32 s at most
+        for a, b in zip(cuts[:-1], cuts[1:]):
+            v_mean = float(speed[a:b + 1].mean())
+            add("cruise", t[a], t[b], 0.15 + 0.3 * _norm((b - a) * DT, 8, 30) + 0.15 * _norm(v_mean, 3, 15),
+                speed_m_per_s=round(v_mean, 1), height_m=round(float(height[a:b + 1].mean()), 1))
     for a, b in _runs((speed < 0.8) & (np.abs(climb) < 0.5), 3.0):
         if t[a] > t[0] + 5 and t[b] < t[-1] - 5:  # not the takeoff or landing
             add("hover", t[a], min(t[b], t[a] + 8), 0.3, height_m=round(float(height[a])))
@@ -146,6 +155,8 @@ def find(path: str, sights: list[follow.Sighting] | None = None, count: int = 8)
     found.sort(key=lambda m: -m["score"])
     kept: list[dict] = []
     for m in found:
+        if m["type"] == "cruise" and sum(k["type"] == "cruise" for k in kept) >= max(2, count // 3):
+            continue  # most of a flight is steady; leave room for the rest
         if all(min(m["out"], k["out"]) - max(m["in"], k["in"])
                < 0.3 * min(m["out"] - m["in"], k["out"] - k["in"]) for k in kept):
             kept.append(m)
@@ -154,12 +165,13 @@ def find(path: str, sights: list[follow.Sighting] | None = None, count: int = 8)
         m["n"] = i
     return {"duration": round(float(t[-1]), 1), "moments": kept,
             "flight": {"top_speed_m_per_s": round(float(speed.max()), 1),
-                       "height_m": [round(float(height.min()), 1), round(float(height.max()), 1)]},
+                       "height_m": [round(float(height.min()), 1), round(float(height.max()), 1)],
+                       **({"position_unreliable_near_s": flight.jumps} if getattr(flight, "jumps", None) else {})},
             "_draw": (pos, subject)}
 
 
 COLORS = {"pass": (255, 80, 80), "orbit": (255, 170, 0), "turn": (255, 230, 0), "dive": (80, 160, 255),
-          "climb": (120, 255, 160), "low_fast": (255, 90, 220), "hover": (200, 200, 200)}
+          "climb": (120, 255, 160), "low_fast": (255, 90, 220), "cruise": (120, 220, 230), "hover": (200, 200, 200)}
 
 
 def draw(result: dict, t: np.ndarray, size: int = 900) -> Image.Image:

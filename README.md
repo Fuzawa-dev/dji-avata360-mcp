@@ -42,7 +42,7 @@ Agent 会：
 
 ### 找精彩片段
 
-`find_moments` 只看飞行数据，就能找出值得剪的段落：贴近主体飞过、绕飞、急转弯、俯冲、拉升、低空高速和悬停。每段都给出入点、出点、关键数字和建议的拍法，并画一张俯视航线图。告诉它主体在哪，还能找出飞过和绕飞主体的片段。
+`find_moments` 只看飞行数据，就能找出值得剪的段落：贴近主体飞过、绕飞、急转弯、俯冲、拉升、低空高速、平稳长镜头和悬停。每段都给出入点、出点、关键数字和建议的拍法，并画一张俯视航线图。告诉它主体在哪，还能找出飞过和绕飞主体的片段。
 
 ### 镜头转场
 
@@ -91,7 +91,7 @@ claude mcp add --scope user dji-avata360 -- dji-avata360-mcp
 
 | 工具 | 作用 |
 |---|---|
-| `list_footage` | 列出文件夹里的 OSV 素材 |
+| `list_footage` | 列出文件夹里的 OSV 素材，损坏的文件会单独标出 |
 | `panorama_sheet` | 带角度网格的全景图，用来找拍摄对象 |
 | `preview_views` | 预览指定角度的画面 |
 | `preview_path` | 预览一段运镜或锁定主体的镜头 |
@@ -99,7 +99,7 @@ claude mcp add --scope user dji-avata360 -- dji-avata360-mcp
 | `track_subject` | 指出主体一次，自动追踪它在整段里的位置 |
 | `render_draft` | 用 ffmpeg 快速渲染小样 |
 | `dji_list_projects` | 列出 DJI Studio 的项目 |
-| `dji_read_project` | 读取项目的时间线和关键帧 |
+| `dji_read_project` | 读取项目的时间线和关键帧（旧版 DJI Studio 的项目也能读，但不能写） |
 | `dji_new_project` | 新建项目 |
 | `dji_write_timeline` | 写入时间线：多段剪辑、关键帧、锁定主体、镜头风格、转场、LUT、画幅 |
 | `dji_open_project` / `dji_close_project` | 打开、关闭项目 |
@@ -110,10 +110,12 @@ claude mcp add --scope user dji-avata360 -- dji-avata360-mcp
 ## 使用须知
 
 - **操作期间别把鼠标停在 DJI Studio 窗口上**，否则后台点击可能失效。窗口被挡住或最小化都没关系。
+- 设置导出选项时，DJI Studio 的对话框有时只认真实鼠标。这时会借用鼠标指针不到半秒，再放回原位。
+- DJI Studio 弹出“软件更新”时，会自动点“稍后提醒我”，不会安装也不会跳过更新。其他弹窗会停下来让你处理。
 - `dji_write_timeline` 会**替换项目的主视频轨**。每次写入前会自动备份到 `%LOCALAPPDATA%\dji-avata360-mcp\backups`。
 - 转场只靠镜头运动，切点本身仍是硬切。音乐、字幕和 DJI Studio 自带的转场效果要在 DJI Studio 里加。
 - 找精彩片段时的高度是相对起飞点的，不是离地或离海面的高度。
-- 预览和小样的颜色用的是 DJI Studio 自带的还原 LUT，和成片很接近；拼接是近似的，以导出的为准。
+- 预览和小样按素材里的镜头标定数据拼接，D-Log M 用 DJI Studio 自带的还原 LUT，构图和颜色都与成片很接近。离镜头几米内的东西在两个镜头的接缝处可能有重影或断裂，以导出的为准。
 - Agent 选的导出设置会被 DJI Studio 记住，成为下次的默认值。
 
 ### 恢复备份
@@ -122,11 +124,15 @@ claude mcp add --scope user dji-avata360 -- dji-avata360-mcp
 
 ## 测试情况
 
-作者只在一台电脑上测过：Windows 10、DJI Studio 1.0.0.30440 和 1.2.46.36626、4K 屏 250% 缩放、Avata 360 的 D-Log M 素材。横版、竖版、360° 全景导出和修改分辨率、帧率都测过。以下情况还没测：
+作者只在一台电脑上测过：Windows 10、DJI Studio 1.0.0.30440 和 1.2.46.36626、4K 屏 250% 缩放、同一架 Avata 360 的素材（普通色彩和 D-Log M，30 和 60 fps）。横版、竖版、360° 全景导出和修改分辨率、帧率都测过。
+
+预览的准确度用 DJI Studio 导出的全景视频量过：在 13 段没有参与镜头校准的素材上，画面方向的偏差中位数是 0.02–0.35°（0.4.0 版是 1.2–2.3°）。
+
+以下情况还没测：
 
 - 其他屏幕缩放、窗口大小和 Windows 版本
 - 项目多到首页要滚动才能找到
-- 普通色彩（非 D-Log M）的素材
+- 其他 Avata 360 机身的素材（镜头标定从素材里读取，只在一架上验证过）
 
 代码改动可以用自动测试检查，不需要素材和 DJI Studio：
 

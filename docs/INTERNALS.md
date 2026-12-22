@@ -31,12 +31,41 @@ Other files: `media_db/data.db` holds the project list (`project_draft_v2`, dura
 
 DJI Studio deletes a new project that is still empty when its tab closes, so `dji_new_project` duplicates an existing project and empties the copy.
 
+### Older projects
+
+Projects made before this format have a single `<hash>.proj` JSON file in the project folder instead. The clips are in `video.tractor[].fragments[]`, with `in`, `out`, `framein` and `length` in 1/30000 s. The view is in the filter `mika.panorama`: `panorama_cus_viewing_mode` is the mode `m`, `panorama_cus_key_Frames_<m>` a JSON list of keyframes (`position` in source time, `params` in degrees, `transition` the easing) and `panorama_cus_preview_params_<m>` the view without keyframes. They can be read, not written. Whether their yaw starts at the same heading as in the current format has not been checked.
+
 ## View geometry
 
 - Projection: `r = sin t / (cos t + d)`, where `d` is the distortion. The frame's half-height is `tan(fov / 2)`, in portrait too.
-- Yaw 0 is the aircraft's heading when the file started recording, and it stays locked to the world. Positive yaw turns left, positive pitch looks up.
+- Yaw 0 is where the camera pointed when the file started recording (the heading of its z axis at the first attitude sample, about a degree away from the aircraft's heading), and it stays locked to the world. Positive yaw turns left, positive pitch looks up.
 - OSV and LRF files carry a `djmd` protobuf stream. Camera attitude quaternions (w, x, y, z) are at `/3/3/2/1/3/{1..4}`, the aircraft's at `/3/4/14/4/{1..4}`. Previews use them to level each frame. Position is in the same stream: latitude and longitude (degrees, 10 Hz) at `/3/4/4/1/{2,3}`, height above takeoff in millimetres at `/3/4/5/1`.
 - An LRF is a 1920x960 side-by-side dual fisheye at 29.97 fps, and is used for previews when it sits next to the OSV.
+
+- The frame shown at a given time is the last one that has begun, not the nearest. In a 60 fps export of a 30 fps recording the difference is half a frame, up to a degree in a fast turn.
+
+## Lens calibration
+
+The first `djmd` packet has the calibration of both lenses, `/2/5/4` for the front one (video stream 0) and `/2/5/3` for the back one (stream 1):
+
+| Field | Meaning |
+|---|---|
+| 1, 2 | focal length x, y in pixels of the 3840 px picture |
+| 3, 4 | centre x, y |
+| 5, 6, 7, 8, 15 | radial distortion `k1`..`k5`: the radius is `f * t * (1 + k1 t^2 + k2 t^4 + k3 t^6 + k4 t^8 + k5 t^10)` for a direction `t` radians off the axis |
+| 20 | two floats, tangential distortion |
+| 26 | mounting quaternion, lens axes to camera body |
+| 12 | angle about the vertical axis, updated by the camera for each recording |
+
+It is OpenCV's fisheye model with one more radial term; without that term the seam is off by up to 4.5 degrees. The lens axes are the optical axis, right and down.
+
+- The mounting quaternions stay the same in every recording. The back lens has to be turned by a further `(yaw_back - yaw_front - 180) - (the same angle from the quaternions)`, with the yaws from field 12. This was up to 0.36 degrees.
+- The picture is read row by row in 16.4 ms from top to bottom, and the middle row 8.8 ms after the frame's first attitude sample. In a turn every row therefore gets its own direction.
+- Attitude samples come 4000 times a second. A 30 fps proxy (LRF) of a 60 fps recording has two blocks of them per packet: `/3/3/2/1` for its own frame and `/3/3/2/2` for the one it leaves out. It holds either the even or the odd frames; the camera's clock at `/3/1/2` (microseconds) tells which.
+- The way from a picture to the lenses is worked out on a grid of about 1.5 degrees and filled in linearly. That is within 0.02 degrees of working it out for every pixel, and 5 to 60 times faster.
+- The two lenses are blended over 8 degrees around the seam. They are a few centimetres apart, so things within a few metres do not line up there. DJI Studio corrects this, the previews do not.
+
+These numbers were found by comparing previews with 360° panoramas exported from DJI Studio, on 8 short clips, and checked on 13 others from recordings between April and December, at 30 and 60 fps, in normal color and D-Log M. The error in direction, measured with optical flow, was 0.02-0.35 degrees (median of the frame) and at most 1 degree at the 90th percentile. The lens model was fixed before the 13 clips were looked at; which frame is shown and the width of the blend were settled on them. Colors, on 8 of the 13, were typically within 2 of 255. Without a calibration in the file, both lenses are taken as perfect 200-degree fisheyes, which is off by 1-2 degrees. All clips are from one aircraft.
 
 ## Following a subject
 
@@ -56,6 +85,8 @@ On a 38-second flyby at 50-110 m, three sightings spread over the clip kept the 
 - Without flight data the visual matches are used as they are, with a warning.
 
 On the lighthouse flyby (47 s, 52-119 m), a mark at a clear moment gave 145 matches within 2.3 degrees on average (5.3 at most) of the hand-read path, in about 12 s. A mark on the wrong thing (the lighthouse hidden behind a cliff) tracked the cliff and was flagged by the fit and the lost stretches.
+
+On 26 fixed subjects in 9 recordings that were not used for choosing the tracker's settings, tracking 4 s forwards and backwards and then from each end back to the mark returned to the mark in 39 of 52 cases, 36 of them within a degree. In the other cases the subject was lost on the way. Other values for the template size, the score, the time step and the gate did no better on 26 further subjects.
 
 ## Shot styles
 
@@ -87,8 +118,11 @@ From the 10 Hz flight path: horizontal speed, vertical speed (smoothed 0.4 s), c
 - pass: a local minimum of distance to the subject (within 3 s either side), at over 3 m/s and under 300 m
 - turn / orbit: turning over 0.15 rad/s for 2 s or more and through 60 degrees or more; an orbit when the turn's centre is near the subject
 - dive / climb: sinking faster than 2 m/s for 1 s, or climbing faster than 2 m/s for 1.5 s
+- cruise: 8 s or more at over 3 m/s without a real turn, climb or dive, cut into takes of at most 32 s; at most a third of the moments returned, or two
 - low fast: in the lowest 30% of the flight's heights and the fastest 30% of its speeds for 2 s or more
 - hover: almost still for 3 s or more, away from takeoff and landing
+
+The position sometimes jumps by up to tens of metres from one fix to the next and stays there, while the speed does not change: the aircraft corrects its idea of where it is. Such a step is replaced by the usual step at that point of the flight, and the times are reported.
 
 Short gaps are bridged, overlapping candidates keep the higher score, and the best `count` are returned in time order.
 
@@ -99,4 +133,6 @@ Short gaps are bridged, overlapping candidates keep the higher score, and the be
 - Qt drops the first click after a popup closes, and clicks on a control the real pointer is hovering over. Every click is therefore checked and repeated if it had no effect.
 - The export form scrolls: for 全景视频 it has two more rows (媒体类型, 导出预设) and 码率 is below the fold. Its dropdowns show about five items and scroll too; 60fps is out of sight while 50fps is chosen. Rows and items are therefore searched for while scrolling, and a number has to match exactly, so a missing 60fps is an error rather than the nearest 50fps.
 - While a dropdown is open, the main window has one more `WindowControl` child. The export dialog is open when a control with the id `globalExportConfirm` exists.
-- Since 1.2, dialogs are drawn in a second top-level window named `AppOverlay`, which lies exactly over the main window and takes the clicks. It is sometimes left click-through (`WS_EX_TRANSPARENT`); a click on the main window behind it fixes that. The editor also has a permanent `WindowControl` with the id `playerOverlay` that is not a dialog.
+- Since 1.2, dialogs are drawn in a second top-level window named `AppOverlay`, which lies exactly over the main window and takes the clicks. At every mouse message DJI Studio looks where the real pointer is, and makes this window click-through (`WS_EX_TRANSPARENT`) while the pointer is not over the dialog, so that posted clicks are lost. When that happens, the pointer is moved over the dialog for the click, for about 0.3 s, and put back.
+- The software update prompt is a plain Windows dialog (`#32770`) and blocks everything else. The server presses its "稍后提醒我" (remind me later) button. Any other dialog of this kind is reported by name and left alone.
+- The editor also has a permanent `WindowControl` with the id `playerOverlay` that is not a dialog.

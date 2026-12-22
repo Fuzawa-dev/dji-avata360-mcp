@@ -126,11 +126,18 @@ def list_projects() -> list[ProjectInfo]:
     return out
 
 
+def legacy_file(pid: int) -> Path | None:
+    """The project file of a project made before the "nova" format."""
+    files = [p for p in project_dir(pid).glob("*.proj") if p.is_file()]
+    return max(files, key=lambda p: p.stat().st_mtime) if files else None
+
+
 def latest_generation(pid: int) -> Path:
     d = draft_dir(pid)
     gens = [int(p.name) for p in d.iterdir() if p.is_dir() and p.name.isdigit()] if d.is_dir() else []
     if not gens:
-        raise FileNotFoundError(f"project {pid} has no nova draft (legacy or empty project)")
+        old = " It was made with an older DJI Studio: it can be read, not written." if legacy_file(pid) else ""
+        raise FileNotFoundError(f"project {pid} has no timeline in the current format.{old}")
     return d / str(max(gens)) / "draft.json"
 
 
@@ -210,6 +217,50 @@ def summarize(doc: dict) -> dict:
             clips.append(item)
         tracks.append({"track": ti, "id": tid, "type": tr.get("type"), "clips": clips})
     return {"fps": settings.get("fps"), "ratio": settings.get("ratio"), "tracks": tracks}
+
+
+LEGACY_TICKS = 30000  # per second
+LEGACY_MODES = {"1": "自由视角 (free view)", "2": "拍摄视角 (camera view)", "3": "自由视角, 方向锁定 (free view, direction lock)"}
+
+
+def _legacy_view(p: dict) -> dict:
+    return {"yaw": round(p.get("hDegree", 0), 2), "pitch": round(p.get("vDegree", 0), 2),
+            "roll": round(p.get("rotationZ", 0), 2), "fov": round(p.get("fov", 60), 2),
+            "distortion": round(p.get("distortion", 1), 3)}
+
+
+def summarize_legacy(doc: dict) -> dict:
+    """The same outline as summarize() for a project made before the "nova" format."""
+    profile, tracks = doc.get("profile", {}), []
+    for ti, tr in enumerate(doc.get("video", {}).get("tractor", [])):
+        clips = []
+        for f in tr.get("fragments", []):
+            start, a, b = (f.get(k, 0) / LEGACY_TICKS for k in ("framein", "in", "out"))
+            item = {"file": f.get("path"), "timeline": [round(start, 3), round(start + f.get("length", 0) / LEGACY_TICKS, 3)],
+                    "source_in": round(a, 3), "source_out": round(b, 3)}
+            if f.get("speed", 1) != 1:
+                item["speed"] = f["speed"]
+            filters = f.get("filters", [])
+            pano = next((x for x in filters if x.get("id") == "mika.panorama"), None)
+            if pano:
+                v = {q.get("name"): q.get("value") for q in pano.get("para", [])}
+                mode = str(v.get("panorama_cus_viewing_mode") or "")
+                keys = json.loads(v.get(f"panorama_cus_key_Frames_{mode}") or "[]")
+                item["view_mode"] = LEGACY_MODES.get(mode, f"mode {mode}")
+                item["keyframes"] = [{"t": round(k.get("position", 0) / LEGACY_TICKS - a, 3), **_legacy_view(k.get("params", {})),
+                                      "ease": k.get("transition", 0)} for k in keys]
+                still = v.get(f"panorama_cus_preview_params_{mode}")
+                if still and not keys:
+                    item["static_view"] = _legacy_view(json.loads(still))
+                item["lut"] = next((x.get("slug") for x in filters if str(x.get("slug") or "").startswith("LOG_")), None)
+            clips.append(item)
+        tracks.append({"track": ti, "clips": clips})
+    return {"fps": profile.get("framerate"), "ratio": _ratio(profile.get("width"), profile.get("height")), "tracks": tracks}
+
+
+def _ratio(w: int | None, h: int | None) -> list[int] | None:
+    g = math.gcd(w or 0, h or 0)
+    return [w // g, h // g] if w and h else None
 
 
 # ---------------------------------------------------------------- writing

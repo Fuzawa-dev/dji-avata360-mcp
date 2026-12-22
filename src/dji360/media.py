@@ -6,8 +6,11 @@ import os
 import re
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -111,40 +114,84 @@ def probe(path: str) -> OsvInfo:
     )
 
 
-def list_osv(folder: str, recursive: bool = False) -> list[OsvInfo]:
+def list_osv(folder: str, recursive: bool = False) -> tuple[list[OsvInfo], list[dict]]:
+    """The readable .OSV files of a folder, and those that are not (a recording cut short by a crash or a flat
+    battery has no index and cannot be opened)."""
     root = Path(folder)
     if not root.is_dir():
         raise NotADirectoryError(folder)
     it = root.rglob("*") if recursive else root.iterdir()
     files = sorted(p for p in it if p.suffix.lower() == ".osv")
-    return [probe(str(p)) for p in files]
+
+    def look(p: Path) -> OsvInfo | dict:
+        try:
+            info = probe(str(p))
+            if info.video_streams >= 2 and info.duration > 0:
+                return info
+            return {"path": info.path, "size_mb": info.size_mb, "error": "no 360° video in this file"}
+        except (RuntimeError, KeyError, ValueError) as e:
+            cut = "moov atom not found" in str(e)
+            return {"path": norm(p), "size_mb": round(p.stat().st_size / 1e6, 1),
+                    "error": "damaged or unfinished recording" if cut else str(e)[:200]}
+
+    with ThreadPoolExecutor(4) as pool:
+        found = list(pool.map(look, files))
+    return [x for x in found if isinstance(x, OsvInfo)], [x for x in found if isinstance(x, dict)]
 
 
-def dual_fisheye_frame(path: str, t: float, prefer_proxy: bool = True, lens: int = 960) -> np.ndarray:
-    """Raw side-by-side dual-fisheye frame (H x 2H x 3 RGB) at source time t."""
+@lru_cache(maxsize=256)
+def frame_grid(src: str) -> tuple[Fraction, int]:
+    """Frame rate and number of frames of the first video stream; frame k is shown at k / rate."""
+    r = run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate,nb_frames,duration",
+             "-of", "json", src], 60)
+    try:
+        s = json.loads(r.stdout)["streams"][0]
+        rate = Fraction(s["r_frame_rate"])
+        return rate, int(s.get("nb_frames") or round(float(s["duration"]) * rate))
+    except (KeyError, IndexError, ValueError, ZeroDivisionError) as e:
+        raise RuntimeError(f"cannot read the frame rate of {src}: {r.stderr.strip()[:300]}") from e
+
+
+def frame_at(src: str, t: float) -> tuple[int, float, float]:
+    """The frame of `src` on screen at t, which is the last one that has begun (DJI Studio does the same): its
+    number, its time, and where to seek so that ffmpeg starts with it."""
+    rate, count = frame_grid(src)
+    k = int(np.clip(np.floor(t * float(rate) + 0.02), 0, max(0, count - 1)))
+    return k, float(k / rate), max(0.0, float((k - Fraction(1, 2)) / rate))
+
+
+def dual_fisheye_frame(path: str, t: float, prefer_proxy: bool = True, lens: int = 960,
+                       lag: float = 0.0) -> tuple[np.ndarray, float]:
+    """The raw side-by-side dual-fisheye frame (H x 2H x 3 RGB) on screen at source time t, and its exact time.
+
+    `lag` is how much later than its own time a proxy frame was taken (telemetry.Attitude.lag)."""
     path = norm(path)
     lrf = sidecar(path, ".LRF") if path.lower().endswith(".osv") else None
     if (prefer_proxy and lrf) or path.lower().endswith(".lrf"):
         src = lrf if (prefer_proxy and lrf) else path
+        lag = lag if src == lrf else 0.0
         graph = f"[0:v:0]scale={2 * lens}:{lens}"
     else:
-        src = path
+        src, lag = path, 0.0
         graph = f"[0:v:0]scale={lens}:{lens}[a];[0:v:1]scale={lens}:{lens}[b];[a][b]hstack"
-    cmd = [FFMPEG, "-v", "error", "-ss", f"{max(0.0, t):.3f}", "-i", src, "-filter_complex",
+    _, at, seek = frame_at(src, t - lag)
+    cmd = [FFMPEG, "-v", "error", "-ss", f"{seek:.4f}", "-i", src, "-filter_complex",
            graph + ",format=rgb24", "-frames:v", "1", "-f", "rawvideo", "-"]
     r = run(cmd, 120, binary=True)
     need = 2 * lens * lens * 3
     if r.returncode or len(r.stdout) < need:
         raise RuntimeError(f"ffmpeg frame extraction failed at {t}s: {r.stderr.decode('utf-8', 'replace')[-400:]}")
-    return np.frombuffer(r.stdout[:need], np.uint8).reshape(lens, 2 * lens, 3)
+    return np.frombuffer(r.stdout[:need], np.uint8).reshape(lens, 2 * lens, 3), at + lag
 
 
 def dual_fisheye_frames(path: str, start: float, end: float, step: float, lens: int = 960, chunk: float = 4.0,
-                        backward: bool = False):
+                        backward: bool = False, lag: float = 0.0):
     """Raw dual-fisheye frames about every `step` seconds from start to end, as (time, frame) with each frame's own
-    time; from the end back to the start if `backward`. Decodes a few seconds at a time."""
+    time; from the end back to the start if `backward`. Decodes a few seconds at a time. `lag` as above."""
     path = norm(path)
     lrf = sidecar(path, ".LRF") if path.lower().endswith(".osv") else None
+    lag = lag if lrf else 0.0
+    start, end = max(0.0, start - lag), max(0.0, end - lag)
     src = lrf or path
     scale = f"scale={2 * lens}:{lens}" if lrf or path.lower().endswith(".lrf") else None
     edges = [x for x in np.arange(start, end, chunk)] or [start]
@@ -168,6 +215,6 @@ def dual_fisheye_frames(path: str, start: float, end: float, step: float, lens: 
         if r.returncode or not n:
             raise RuntimeError(f"ffmpeg could not read frames {lo:.1f}-{hi:.1f}s: "
                                f"{r.stderr.decode('utf-8', 'replace')[-300:]}")
-        pairs = [(times[i], np.frombuffer(r.stdout[i * need:(i + 1) * need], np.uint8).reshape(lens, 2 * lens, 3))
+        pairs = [(times[i] + lag, np.frombuffer(r.stdout[i * need:(i + 1) * need], np.uint8).reshape(lens, 2 * lens, 3))
                  for i in range(n)]
         yield from (pairs[::-1] if backward else pairs)
