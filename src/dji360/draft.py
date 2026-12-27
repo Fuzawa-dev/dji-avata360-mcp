@@ -23,6 +23,7 @@ import tempfile
 import time
 import uuid
 import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,7 +44,7 @@ def new_id() -> str:
 
 
 def dump_signed(data: dict) -> str:
-    s = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+    s = json.dumps(data, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     return '{"signature":"%s","signature_method":"crc32","data":%s}' % (format(zlib.crc32(s.encode("utf-8")), "08x"), s)
 
 
@@ -51,10 +52,18 @@ def studio_processes() -> list[psutil.Process]:
     """The DJI Studio editor itself. Its helpers run the same exe with --type=..., such as the quick look that
     previews .OSV files in Explorer; they have no window and keep no project open."""
     found = []
-    for p in psutil.process_iter(["name", "cmdline"]):
-        if (p.info.get("name") or "").lower() == "dji studio.exe":
-            if not any(a.startswith("--type=") for a in (p.info.get("cmdline") or [])):
-                found.append(p)
+    # On Windows reading every process's command line can take seconds per UI check.
+    for p in psutil.process_iter(["name"]):
+        if (p.info.get("name") or "").lower() != "dji studio.exe":
+            continue
+        try:
+            if any(a.startswith("--type=") for a in p.cmdline()):
+                continue
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            pass  # treat an inaccessible editor as running for write protection
+        found.append(p)
     return found
 
 
@@ -62,10 +71,22 @@ def studio_running() -> bool:
     return bool(studio_processes())
 
 
-def open_project_ids() -> list[int]:
+def open_project_ids(*, strict: bool = False, with_tab_check: bool = False) -> list[int]:
+    """Listing projects is best-effort. Never assume they are closed when writing."""
     try:
-        return [int(x) for x in json.loads(OPEN_JSON.read_text(encoding="utf-8")).get("openedProject", [])]
-    except (OSError, ValueError):
+        state = json.loads(OPEN_JSON.read_text(encoding="utf-8-sig"))
+        # During recovery Studio can omit the list entirely. Only a caller
+        # checking the visible tabs may treat this as an empty *recorded* list.
+        if with_tab_check and state == {"isNormalClosed": False}:
+            return []
+        ids = state["openedProject"]
+        if not isinstance(ids, list) or not all(type(x) is int or isinstance(x, str) and x.isdecimal() for x in ids):
+            raise ValueError("invalid openedProject")
+        return [int(x) for x in ids]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        if strict:
+            raise RuntimeError(f"Cannot verify which projects are open in DJI Studio ({OPEN_JSON}). "
+                               "Retry after Studio finishes saving, or quit Studio first.") from e
         return []
 
 
@@ -154,12 +175,15 @@ def load_for_write(pid: int) -> tuple[Path, dict]:
     try:
         doc = json.loads(raw)
         nodes = doc["data"]["nodes"]
-        root = next(n for n in nodes if n["__type__"] == "Draft")
-        known = (doc.get("signature_method") == "crc32" and isinstance(root["tracks"], list)
-                 and any(n["id"] == root["draft_settings"] for n in nodes))
+        by = {n["id"]: n for n in nodes}
+        root, = [n for n in nodes if n["__type__"] == "Draft"]
+        known = (doc.get("signature_method") == "crc32" and len(by) == len(nodes)
+                 and by[root["draft_settings"]]["__type__"] == "DraftSettings"
+                 and isinstance(root["tracks"], list)
+                 and all(by[t]["__type__"] == "Track" for t in root["tracks"]))
         body = raw[raw.index('"data":') + len('"data":'):raw.rindex("}")].strip()
         signed = format(zlib.crc32(body.encode("utf-8")), "08x") == doc["signature"]
-    except (ValueError, KeyError, TypeError, StopIteration):
+    except (ValueError, KeyError, TypeError):
         known = signed = False
     if not (known and signed):
         raise RuntimeError(f"project {pid} is not in the project format this server knows, so it was left alone. "
@@ -167,11 +191,44 @@ def load_for_write(pid: int) -> tuple[Path, dict]:
     return path, doc
 
 
-def save(path: Path, data: dict) -> None:
-    """Swap the draft file in one step, so that a crash cannot leave half a file."""
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(dump_signed(data), encoding="utf-8", newline="")
-    os.replace(tmp, path)
+@contextmanager
+def _writer(pid: int):
+    """Keep concurrent MCP processes out of the check/backup/replace window."""
+    lock = draft_dir(pid).parent / ".dji360-write.lock"  # outside the backup tree
+    delete_on_close = getattr(os, "O_TEMPORARY", 0)  # Windows also releases it on a crash
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY | delete_on_close)
+    except FileExistsError as e:
+        raise RuntimeError(f"another write to project {pid} is in progress. Retry later.") from e
+    try:
+        yield
+    finally:
+        os.close(fd)
+        if not delete_on_close:
+            lock.unlink(missing_ok=True)
+
+
+def _commit(pid: int, path: Path, doc: dict, *, backup_first: bool) -> Path | None:
+    """The original signature stays on doc while its data is edited in memory."""
+    def check_current() -> None:
+        current, latest = load_for_write(pid)
+        if current != path or latest["signature"] != doc["signature"]:
+            raise RuntimeError(f"project {pid} changed during editing. Read it again before retrying.")
+
+    with _writer(pid):
+        check_current()
+        saved = backup(pid) if backup_first else None
+        tmp = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".dji360-", suffix=".tmp", delete=False)
+        try:
+            with tmp:
+                tmp.write(dump_signed(doc["data"]).encode("utf-8"))
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            check_current()  # Studio may have reopened or saved while we were copying
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+        return saved
 
 
 # ---------------------------------------------------------------- reading
@@ -350,10 +407,20 @@ def _descendants(nodes: list[dict], root_ids: set[str]) -> set[str]:
 
 
 def backup(pid: int) -> Path:
-    dst = BACKUPS / f"project{pid}" / time.strftime("%Y%m%d-%H%M%S")
-    dst.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(draft_dir(pid), dst / "draft.proj", dirs_exist_ok=True)
+    parent = BACKUPS / f"project{pid}"
+    parent.mkdir(parents=True, exist_ok=True)
+    dst = Path(tempfile.mkdtemp(dir=parent, prefix=time.strftime("%Y%m%d-%H%M%S-")))
+    # An interrupted copy must not look like a restorable draft.
+    shutil.copytree(draft_dir(pid), dst / "draft.partial")
+    (dst / "draft.partial").rename(dst / "draft.proj")
     return dst
+
+
+def parse_ratio(ratio: str) -> tuple[int, int]:
+    parts = [s.strip() for s in ratio.replace("/", ":").split(":")]
+    if len(parts) != 2 or not all(s.isdecimal() and int(s) > 0 for s in parts):
+        raise ValueError("aspect ratio must be two positive integers, e.g. 16:9 or 9/16")
+    return int(parts[0]), int(parts[1])
 
 
 def make_blank(pid: int, ratio: str | None = None) -> None:
@@ -362,16 +429,25 @@ def make_blank(pid: int, ratio: str | None = None) -> None:
     nodes = doc["data"]["nodes"]
     d = next(n for n in nodes if n["__type__"] == "Draft")
     settings = next(n for n in nodes if n["id"] == d["draft_settings"])
-    if ratio:
-        settings["ratio"] = [int(x) for x in ratio.replace("/", ":").split(":")]
+    if ratio is not None:
+        settings["ratio"] = list(parse_ratio(ratio))
     track = {"__type__": "Track", "id": new_id(), "parent_id": d["id"], "type": 1, "volume": 1.0}
     d["tracks"], d["assets"] = [track["id"]], []
     doc["data"]["nodes"] = [track, d, settings]
-    save(path, doc["data"])
+    _commit(pid, path, doc, backup_first=False)
+
+
+def verified_open_ids() -> list[int]:
+    """Check the actual editor as well: Studio omits crash-restored tabs from its JSON."""
+    if not studio_running():
+        return []
+    from . import gui
+    with gui.studio(launch=False) as st:
+        return gui.project_tabs(st)
 
 
 def check_writable(pid: int) -> None:
-    if studio_running() and pid in open_project_ids():
+    if pid in verified_open_ids():
         raise RuntimeError(f"project {pid} is open in DJI Studio. Close its tab first (dji_close_project), "
                            "otherwise DJI Studio overwrites the change when it saves.")
 
@@ -386,22 +462,54 @@ def _main_track(tracks: list[dict], by: dict[str, dict]) -> dict | None:
     return next((t for t in video if t.get("clips")), None) or next(iter(video), None)
 
 
+def check_export_cut(pid: int, expected_duration: float | None, expected_clips: int | None) -> None:
+    """Studio can silently shorten the main track when resolving offline media."""
+    if expected_duration is None and expected_clips is None:
+        return
+    if expected_duration is not None and not 0 < expected_duration < float("inf"):
+        raise ValueError("expected_duration must be positive and finite")
+    if expected_clips is not None and expected_clips < 1:
+        raise ValueError("expected_clips must be at least 1")
+    _, doc = load(pid)
+    nodes = doc["data"]["nodes"]
+    by = {n["id"]: n for n in nodes}
+    root = next(n for n in nodes if n["__type__"] == "Draft")
+    track = _main_track([by[k] for k in root.get("tracks", [])], by)
+    clips = (track or {}).get("clips", [])
+    duration = max((c["e"] for c in clips), default=0) / 1e6
+    num, den = by[root["draft_settings"]].get("fps", [30, 1])
+    mismatch = []
+    if expected_clips is not None and len(clips) != expected_clips:
+        mismatch.append(f"{len(clips)} clips, expected {expected_clips}")
+    if expected_duration is not None and abs(duration - expected_duration) > den / num + 1e-6:
+        mismatch.append(f"{duration:g}s, expected {expected_duration:g}s")
+    if mismatch:
+        raise ValueError(f"Project {pid} main video track: {', '.join(mismatch)}. "
+                         "Export stopped. Check for missing media and read the project again.")
+
+
 def write_timeline(pid: int, clips: list[ClipSpec], ratio: str | None = None, fps: int | None = None,
-                   dry_run: bool = False) -> dict:
-    """Replace the main video track of project `pid` with `clips`, placed back to back."""
+                   dry_run: bool = False, *, snapshot: tuple[Path, dict] | None = None) -> dict:
+    """Replace the main video track. Pass a fresh load_for_write result if planning started earlier.
+
+    The supplied snapshot is edited in memory and checked against the disk before committing.
+    """
     if not clips:
         raise ValueError("clips is empty")
-    path, doc = load_for_write(pid)
+    path, doc = snapshot if snapshot is not None else load_for_write(pid)
     nodes: list[dict] = doc["data"]["nodes"]
     by = {n["id"]: n for n in nodes}
     draft = next(n for n in nodes if n["__type__"] == "Draft")
     settings = by[draft["draft_settings"]]
-    if fps:
+    if fps is not None:
+        if fps <= 0:
+            raise ValueError("fps must be positive")
         settings["fps"] = [int(fps), 1]
-    if ratio:
-        a, b = (int(x) for x in ratio.replace("/", ":").split(":"))
-        settings["ratio"] = [a, b]
+    if ratio is not None:
+        settings["ratio"] = list(parse_ratio(ratio))
     f = settings.get("fps", [30, 1])
+    if f[0] <= 0 or f[1] <= 0:
+        raise ValueError(f"invalid project frame rate {f}")
     fps_v = f[0] / f[1]
 
     tracks = [by[t] for t in draft.get("tracks", []) if t in by]
@@ -421,7 +529,7 @@ def write_timeline(pid: int, clips: list[ClipSpec], ratio: str | None = None, fp
     draft["assets"] = [a for a in draft.get("assets", []) if a in keep_assets]
 
     def asset_for(file: str, info: media.OsvInfo) -> dict:
-        loc = media.norm(file)
+        loc = media.norm(Path(file).resolve())
         for n in nodes:
             if n["__type__"] == "Asset" and n.get("type") == 1 and str(n.get("locator", "")).lower() == loc.lower():
                 return n
@@ -446,12 +554,11 @@ def write_timeline(pid: int, clips: list[ClipSpec], ratio: str | None = None, fp
     cursor = 0
     report = []
     for spec in clips:
-        info = media.probe(spec.file)
+        info = media.require_osv(spec.file)
         in_us = int(round(spec.source_in * 1e6))
         if not 0 <= spec.source_in < spec.source_out or spec.source_in >= info.duration:
             raise ValueError(f"{spec.file}: bad source range {spec.source_in}-{spec.source_out} (file is {info.duration:.2f}s)")
-        frames = max(1, round((spec.source_out - spec.source_in) * fps_v))
-        frames = min(frames, max(1, int((info.duration - spec.source_in) * fps_v)))
+        frames = media.output_frames(spec.source_in, min(spec.source_out, info.duration), fps_v)
         out_us = min(int(info.duration * 1e6), in_us + int(round(frames * 1e6 / fps_v)))
         t0, t1 = cursor, int(round((round(cursor * fps_v / 1e6) + frames) * 1e6 / fps_v))
         asset = asset_for(spec.file, info)
@@ -473,11 +580,10 @@ def write_timeline(pid: int, clips: list[ClipSpec], ratio: str | None = None, fp
 
     result = {"project": pid, "draft": str(path), "duration": round(cursor / 1e6, 3), "clips": report,
               "fps": settings.get("fps"), "ratio": settings.get("ratio")}
-    if install.version_warning():
-        result["warning"] = install.version_warning()
+    if warning := install.version_warning():
+        result["warning"] = warning
     if dry_run:
         result["dry_run"] = True
         return result
-    result["backup"] = str(backup(pid))
-    save(path, doc["data"])
+    result["backup"] = str(_commit(pid, path, doc, backup_first=True))
     return result

@@ -27,7 +27,7 @@ A project lives in `%LOCALAPPDATA%\DJI Studio\project\<id>\nova\draft.proj\<gene
 - The D-Log M LUT is an `Asset` of type 17, scheme 5, locator `LOG_Avata360_DLogM`, referenced by a `LutRecoveryFilter`. The LUT itself is `<install folder>\<version>\filter\LUT\LOG_Avata360_DLogM\*.cube`, and previews use that file.
 - Before writing, the server checks the signature and the structure of the draft and refuses anything it does not recognize.
 
-Other files: `media_db/data.db` holds the project list (`project_draft_v2`, durations in 1/30000 s) and the export jobs (`composeList`, state 1 = running, 2 = done). `project_json.json` lists the open projects in tab order.
+Other files: `media_db/data.db` holds the project list (`project_draft_v2`, durations in 1/30000 s) and the export jobs (`composeList`, state 1 = running, 2 = done). `project_json.json` normally lists open projects in tab order. Studio 1.2.46 can omit restored tabs after a crash. When the counts differ, the server checks visible tab labels against unique project names before writing or closing a project.
 
 DJI Studio deletes a new project that is still empty when its tab closes, so `dji_new_project` duplicates an existing project and empties the copy.
 
@@ -41,7 +41,8 @@ Projects made before this format have a single `<hash>.proj` JSON file in the pr
 - Yaw 0 is where the camera pointed when the file started recording (the heading of its z axis at the first attitude sample, about a degree away from the aircraft's heading), and it stays locked to the world. Positive yaw turns left, positive pitch looks up.
 - OSV and LRF files carry a `djmd` protobuf stream. Camera attitude quaternions (w, x, y, z) are at `/3/3/2/1/3/{1..4}`, the aircraft's at `/3/4/14/4/{1..4}`. Previews use them to level each frame. Position is in the same stream: latitude and longitude (degrees, 10 Hz) at `/3/4/4/1/{2,3}`, height above takeoff in millimetres at `/3/4/5/1`.
 - An LRF is a 1920x960 side-by-side dual fisheye at 29.97 fps, and is used for previews when it sits next to the OSV.
-
+- A single cached ffprobe result supplies both the recording details and the first stream's frame grid. The last usable pair of lens frames sets the OSV duration when stream timing is available. Container duration can include a longer audio track.
+- Studio writing and draft rendering round each trimmed interval to the nearest output frame once, with a minimum of one frame. Use the rendered duration when checking a many-cut edit because rounding accumulates at the cuts.
 - The frame shown at a given time is the last one that has begun, not the nearest. In a 60 fps export of a 30 fps recording the difference is half a frame, up to a degree in a fast turn.
 
 ## Lens calibration
@@ -79,7 +80,7 @@ On a 38-second flyby at 50-110 m, three sightings spread over the clip kept the 
 
 `track_subject` finds a marked subject again in the footage, so the agent does not have to read three sightings off panorama sheets.
 
-- Frames are decoded every 0.25 s straight from the dual fisheye (the low-resolution stream when the file has one), with their exact times (`select` + `showinfo`, `-copyts`). Each one is undistorted into a 256 px, 40-degree view aimed where the subject is expected, using the lens maps and the attitude at that frame's time, then turned to grey with CLAHE.
+- Frames are decoded roughly every 0.25 s straight from the dual fisheye (the low-resolution stream when the file has one). A single grid of frame indices spans both endpoints. Short batches select those indices by timestamp (`select` and `-copyts`) in either direction. Each frame is undistorted into a 256 px, 40-degree view aimed where the subject is expected, using the lens maps and the attitude at that frame's time, then turned to grey with CLAHE.
 - A 48 px template around the subject is searched for with normalized cross-correlation. It is updated at every step and pulled back towards the first template so it does not drift. A match counts at a score of 0.6 or more and within 6 degrees of the prediction (constant speed from the last steps). Tracking runs from the mark forwards and backwards, and stops after a second without a match.
 - The matches are then fitted with the same model as above (position, `c`), first near the mark and widening, keeping matches within `2.5 + atan(3 m / distance)` degrees of the fit. A second pass searches around the fitted direction only, the fit is redone on its matches, and the times with no match within 0.6 s are reported as lost; there the fitted direction stands in.
 - Without flight data the visual matches are used as they are, with a warning.
@@ -125,6 +126,16 @@ From the 10 Hz flight path: horizontal speed, vertical speed (smoothed 0.4 s), c
 The position sometimes jumps by up to tens of metres from one fix to the next and stays there, while the speed does not change: the aircraft corrects its idea of where it is. Such a step is replaced by the usual step at that point of the flight, and the times are reported.
 
 Short gaps are bridged, overlapping candidates keep the higher score, and the best `count` are returned in time order.
+
+## Rough cuts and export checks
+
+`suggest_edit` keeps up to 64 flight summaries, keyed by the same OSV and LRF file stamps as the attitude cache. Each summary holds the usable length, up to 20 detected events and the GPS jump times. Large position and attitude arrays stay out of this cache.
+
+Selection works in milliseconds. A selected interval splits the available range in its recording into two disjoint gaps. The next choice prefers a high event score, a new recording and a different maneuver. Nearby repeats of the same maneuver receive a penalty. A shot without an eligible event uses the center of a remaining gap. The final order follows the input paths and source times.
+
+`flightview` unwraps aircraft headings before smoothing, then converts them to DJI yaw relative to the recording's initial heading. It limits the speed of the interpolated move, including the acceleration caused by easing at the ends. Each shot has 3–9 editable keys. A GPS-free recording can still provide heading and camera stabilization.
+
+`verify_export` inspects the first video stream other than cover art. Full decoding maps that stream and all audio tracks to FFmpeg's null output. Passthrough timing prevents frame duplication or dropping. A missing completion marker, decoding error, changed file, or mismatch between declared and decoded frame counts fails the check.
 
 ## Driving the window
 

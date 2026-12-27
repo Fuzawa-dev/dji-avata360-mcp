@@ -239,7 +239,7 @@ wheels = [
 
 [[package]]
 name = "dji-avata360-mcp"
-version = "0.5.0"
+version = "0.7.0"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
@@ -249,7 +249,9 @@ dependencies = [
     { name = "pillow" },
     { name = "psutil" },
     { name = "pydantic" },
+    { name = "starlette" },
     { name = "uiautomation" },
+    { name = "uvicorn" },
     { name = "winrt-runtime" },
     { name = "winrt-windows-foundation" },
     { name = "winrt-windows-foundation-collections" },
@@ -272,7 +274,9 @@ requires-dist = [
     { name = "pillow" },
     { name = "psutil" },
     { name = "pydantic", specifier = ">=2" },
+    { name = "starlette", specifier = ">=0.49" },
     { name = "uiautomation" },
+    { name = "uvicorn", specifier = ">=0.34" },
     { name = "winrt-runtime" },
     { name = "winrt-windows-foundation" },
     { name = "winrt-windows-foundation-collections" },

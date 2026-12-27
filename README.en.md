@@ -8,6 +8,16 @@ The agent looks at the footage, plans the camera moves and builds the timeline. 
 
 > Unofficial and not affiliated with DJI. It reads and writes DJI Studio project files, a format DJI does not document, so **a DJI Studio update may break it**.
 
+## Local editing workbench
+
+On Windows, run [启动工作台.cmd](启动工作台.cmd) or `uv run --locked python -m dji360.workbench` from the repository root. The browser opens on loopback starting at port 8765. Add `--no-browser` to suppress launch. The MCP stdio command remains available independently.
+
+Import OSV recordings and matching LRF/SRT files together. The workbench first copies them to `footage/imports/`, skipping existing names. It scans the local `footage/` tree, including edit plans in `footage/previews/`. Keep the workspace and Studio export folder off the E and F source drives.
+
+Select up to 32 recordings for a rough cut, or regenerate camera motion on an existing timeline. Drag shots to reorder, double-click to trim, and click diamonds to edit keyframes. Space starts playback and renders an H.264 preview if needed. Ctrl+S saves a new plan under `.workbench/projects/`. Generated previews are in `.workbench/previews/`. Color, stitching and stabilization can differ from the final render.
+
+The export dialog can download a preview or create a separate DJI Studio project, write the timeline, export to Studio's configured directory and check the output. Keep the desktop unlocked and avoid interacting with the editor during export. Closing the browser leaves jobs running. Press Ctrl+C in the launcher window to stop the server.
+
 ## What it does
 
 Ask your agent something like:
@@ -44,6 +54,46 @@ Add `bank` to lean the horizon into turns like an FPV drone. Horizontal and vert
 
 `find_moments` reads the flight data and finds stretches worth cutting: close passes of a subject, orbits, hard turns, dives, climbs, low fast runs, long steady runs and hovers. Each comes with in/out points, numbers and a suggested way to frame it, plus a top-down map of the flight. Tell it where the subject is to find the passes and orbits around it.
 
+### Make a rough cut from several flights
+
+Pass paths from `list_footage` to `suggest_edit` to get an editable timeline. For example, ask for a 16-second portrait edit with shots around four seconds long.
+
+```json
+{
+  "files": ["D:/footage/Coast.OSV", "D:/footage/Sunset.OSV"],
+  "target_seconds": 16,
+  "shot_seconds": 4,
+  "aspect": "9:16",
+  "transition": "cut"
+}
+```
+
+Choose 1–32 files, a target of 1–180 seconds and a preferred shot length of 2–20 seconds. The tool scores flight movements, favors variety and keeps input order and source chronology. The view follows the aircraft heading, with gentler turns in portrait. Check the subject in the preview and use `track_subject` for shots that need to follow a specific landmark.
+
+- Pass the returned `clips` and `aspect` directly to `preview_timeline` or `render_draft`. Use `aspect` as `ratio` for `dji_write_timeline`. Planning leaves projects untouched.
+- `selections` lists each timeline start, maneuver and raw score. If GPS is missing or highlights run out, `generic` shots use remaining footage. A shortfall reduces the edit length without repeating source intervals.
+- Check `skipped` for duplicates and unreadable files, and `notes` for warnings. If no files qualify, `clips` is empty.
+
+### Automatic camera moves and freestyle rolls
+
+Use `auto_camera` with the `clips` returned by `suggest_edit`, or supply just the source ranges. It replaces manual camera keys in a returned copy and preserves subject tracking, LUT settings and existing transitions. The source files and Studio projects stay untouched.
+
+```json
+{
+  "clips": [{"file": "D:/footage/Coast.OSV", "in": 3.75, "out": 11.75}],
+  "aspect": "9:16",
+  "style": "freestyle",
+  "intensity": 0.85,
+  "auto_roll": true
+}
+```
+
+Choose `steady` for level nose tracking, `fpv` for banking based on the actual turn, or `freestyle` for stronger banks, dives, reveals and field-of-view changes. Intensity ranges from 0 to 1.
+
+In freestyle mode, `auto_roll` at intensity 0.5 or above adds at most one full rotation. It favors an energetic free cut with at least 2.5 seconds on either side. A single take of at least five seconds splits into two contiguous source ranges at its midpoint to cross DJI's ±180° roll limit. Disable `auto_roll` to keep just the banking and reframing.
+
+To pick and style footage in one call, give `suggest_edit` the options `"camera_style": "freestyle", "transition": "auto"`. Explicit `"transition": "roll"` applies the roll to every suitable cut. Check the half-second either side of `roll_at` using `preview_timeline`.
+
 ### Camera transitions
 
 Between two clips, add a transition made only of camera movement. DJI Studio still makes a hard cut, but it reads as one move:
@@ -58,6 +108,43 @@ Between two clips, add a transition made only of camera movement. DJI Studio sti
 - Windows OCR for Chinese (included in Chinese Windows; elsewhere, add the Simplified Chinese language pack)
 - [uv](https://docs.astral.sh/uv/getting-started/installation/), [Git](https://git-scm.com/downloads/win) and [ffmpeg](https://www.gyan.dev/ffmpeg/builds/), all available on the command line
 - At least one DJI Studio project that contains a clip, because new projects are copied from it
+
+## Check a sequence before writing
+
+Pass the same `clips` as for `dji_write_timeline` to `preview_timeline`, with a matching `aspect`. The contact sheet includes follow moves, transitions and per-clip LUT settings. Each sample comes with its clip number, source time and camera angles. This opens and changes no Studio project.
+
+For a cut four seconds into the edit, try these arguments:
+
+```json
+{
+  "clips": [
+    {"file": "D:/footage/A.OSV", "in": 10, "out": 14, "transition": "planet"},
+    {"file": "D:/footage/B.OSV", "in": 20, "out": 25}
+  ],
+  "aspect": "16:9",
+  "times": [3.5, 3.967, 4, 4.5]
+}
+```
+
+Give up to 16 `times` in seconds on the combined timeline. At 4 seconds the second clip begins. With no times, the tool samples both sides of cuts for up to eight clips, then uses clip midpoints for longer edits. Studio rounds timings to project frames when writing.
+
+## Verify an export
+
+Pass the duration and clip count from `dji_write_timeline` to `dji_export`, for example `"expected_duration": 16, "expected_clips": 4`. The tool checks the main video track before opening the project and before confirming the export. This can catch clips dropped while resolving offline media. When the job finishes within the wait period, a failed duration check returns `verification_failed`.
+
+Give `verify_export` the path to a finished MP4 or MOV. By default it reads video and audio metadata. Enable `full_decode` to check decoding and count the actual frames.
+
+```json
+{
+  "file": "D:/exports/Coast.mp4",
+  "expected_duration": 16,
+  "expected_size": "720x1280",
+  "expected_fps": 29.97,
+  "full_decode": true
+}
+```
+
+All three expectations are optional. Supply width × height. Duration can differ by one frame and frame rate by 0.01 fps. Each shot rounds separately to output frames, so use the duration returned by `render_draft` when checking its output. Read `ok`, `errors` and `warnings`, then review the framing, seams and color visually.
 
 ## Install
 
@@ -95,7 +182,10 @@ Update with `uv tool upgrade dji-avata360-mcp`, remove with `uv tool uninstall d
 | `panorama_sheet` | Panoramas with an angle grid, for finding subjects |
 | `preview_views` | Preview the picture at given angles |
 | `preview_path` | Preview a camera move or a shot that follows a subject |
+| `preview_timeline` | Check cuts, transitions and source times across several clips |
 | `find_moments` | Find moments worth cutting from the flight data |
+| `suggest_edit` | Plan an editable rough cut with camera keyframes across several flights |
+| `auto_camera` | Reframe selected shots with steady, FPV or freestyle camera moves |
 | `track_subject` | Point out a subject once and find it through the rest of the footage |
 | `render_draft` | Render a quick draft with ffmpeg |
 | `dji_list_projects` | List DJI Studio projects |
@@ -105,6 +195,7 @@ Update with `uv tool upgrade dji-avata360-mcp`, remove with `uv tool uninstall d
 | `dji_open_project` / `dji_close_project` | Open or close a project |
 | `dji_export` | Export a normal or 360° video |
 | `dji_export_status` | Check export progress |
+| `verify_export` | Check an MP4 or MOV against expectations, optionally decoding the entire file |
 | `dji_screenshot` | Capture the DJI Studio window |
 
 ## Good to know
@@ -113,6 +204,8 @@ Update with `uv tool upgrade dji-avata360-mcp`, remove with `uv tool uninstall d
 - While export options are being set, DJI Studio's dialog sometimes only reacts to the real mouse. The pointer is then borrowed for less than half a second and put back.
 - If DJI Studio shows its software update prompt, the server chooses "remind me later": nothing is installed or skipped. For any other pop-up it stops and leaves the answer to you.
 - `dji_write_timeline` **replaces the project's main video track**. The old draft is first backed up to `%LOCALAPPDATA%\dji-avata360-mcp\backups`.
+- Each backup has its own folder. Writes stop if the project has changed or reopened, or if the running Studio's open tabs cannot be verified. Use `dry_run=true` to review the proposed timeline first.
+- The server keeps up to 16 preview-sized dual-fisheye frames in memory for reframing. Draft renders test NVIDIA hardware encoding and fall back to software if unavailable. Failed or incomplete decoding leaves existing output files intact.
 - Transitions are camera moves; the cut itself is still a hard cut. Add music, titles and DJI Studio's own transition effects in DJI Studio.
 - Heights in found moments are relative to the takeoff point, not to the ground or water below.
 - Previews and drafts are stitched with the lens calibration stored in the footage and use DJI Studio's own D-Log M LUT, so framing and color are close to the final video. Things within a few metres of the drone can look doubled or broken where the two lenses meet; the export is what counts.

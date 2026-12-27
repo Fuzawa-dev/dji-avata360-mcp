@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>AVATA 360 · 全景剪辑工作台</title>
+  <link rel="icon" href="/web/mark.svg"><link rel="stylesheet" href="/web/app.css">
+  <script src="/web/app.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="brand"><img src="/web/mark.svg" alt=""><strong>AVATA <b>360</b></strong><span>剪辑工作台</span></div>
+  <button id="project" class="quiet" title="打开剪辑方案"><i data-i="folder"></i><span id="projectName">载入中</span><i data-i="down"></i></button>
+  <div class="toolbar">
+    <button class="quiet" id="studioStatus" title="查看 DJI Studio 状态"><span class="dot"></span><span>DJI Studio</span></button>
+    <span class="divide"></span>
+    <button id="save" class="quiet" title="保存方案副本 Ctrl+S"><i data-i="save"></i>保存</button>
+    <button id="export" class="primary"><i data-i="export"></i>导出</button>
+  </div>
+</header>
+<main>
+  <aside id="library">
+    <div class="heading"><h2>素材库</h2><span id="count" class="badge">0</span><span class="fill"></span>
+      <button class="icon" id="refresh" title="重新扫描工作区"><i data-i="refresh"></i></button>
+      <button class="small add" id="import"><i data-i="plus"></i>导入</button>
+      <input type="file" id="file" multiple accept=".OSV,.LRF,.SRT" hidden>
+    </div>
+    <div class="find"><i data-i="search"></i><input type="search" placeholder="搜索素材" aria-label="搜索素材" id="search">
+      <button class="icon" id="layout" title="切换列表视图"><i data-i="list"></i></button></div>
+    <div class="selection"><label><input type="checkbox" id="all">全选</label><button class="text" id="selected" aria-pressed="false" title="仅显示已勾选素材">已选 0 项</button>
+      <button class="text" id="addSelected" title="将勾选素材按顺序加入时间线">加入时间线</button></div>
+    <div id="bin"><div class="empty"><i class="spinner"></i>读取本地素材</div></div>
+  </aside>
+  <section id="monitor">
+    <div class="heading"><h2>预览</h2><span class="badge" id="format">16:9</span><span class="fill"></span>
+      <button id="preview" class="quiet small" title="重新渲染可播放的本地预览"><i data-i="render"></i><span>渲染预览</span></button>
+      <button id="quality" class="icon" title="预览画质"><i data-i="settings"></i></button></div>
+    <div id="screen">
+      <video id="video" playsinline muted preload="metadata" hidden></video>
+      <img id="still" alt="当前运镜预览" hidden>
+      <div id="blank" class="empty"><i data-i="film"></i><span>选择素材，生成你的时间线</span></div>
+      <div id="stale" hidden><i data-i="image"></i>单帧预览</div>
+      <div id="loader" hidden><i class="spinner"></i></div>
+    </div>
+    <div class="transport">
+      <div class="time"><span id="position">00:00:00</span><span>/</span><span id="duration">00:00:00</span></div>
+      <div class="controls">
+        <button class="icon" id="prev" title="上一片段"><i data-i="prev"></i></button>
+        <button class="icon" id="play" title="播放 / 暂停（空格）"><i data-i="play"></i></button>
+        <button class="icon" id="next" title="下一片段"><i data-i="next"></i></button>
+      </div>
+      <div class="end">
+        <button class="icon" id="loop" title="循环播放" aria-pressed="false"><i data-i="loop"></i></button>
+        <button class="icon" id="fullscreen" title="全屏预览"><i data-i="expand"></i></button>
+      </div>
+    </div>
+  </section>
+  <aside id="inspector">
+    <nav><button data-tab="automatic" class="on">智能剪辑</button><button data-tab="single">片段调整</button><button data-tab="keys">关键帧</button></nav>
+    <div id="automatic" class="pane">
+      <div class="fields">
+        <div class="group"><h3>画面比例</h3>
+          <div class="seg ratios" id="ratios">
+            <button data-value="16:9"><i class="ratio"></i>16:9</button><button data-value="9:16"><i class="ratio"></i>9:16</button>
+            <button data-value="1:1"><i class="ratio"></i>1:1</button><button data-value="4:3"><i class="ratio"></i>4:3</button>
+          </div>
+        </div>
+        <div class="pair">
+          <label>目标时长<div class="number"><input id="target" type="number" min="1" max="180" value="30" step="1">秒</div></label>
+          <label>单段时长<div class="number"><input id="shot" type="number" min="2" max="20" value="5" step="0.5">秒</div></label>
+        </div>
+        <div class="rule"></div>
+        <div class="group"><h3>自动运镜</h3>
+          <div class="seg styles" id="styles">
+            <button data-value="steady" title="平稳跟随机头"><i data-i="steady"></i>平稳</button>
+            <button data-value="fpv" title="随飞行转向自然压弯"><i data-i="fpv"></i>FPV</button>
+            <button data-value="freestyle" title="加强倾斜、俯冲与抬头"><i data-i="freestyle"></i>花飞</button>
+          </div>
+        </div>
+        <label id="powerLabel">运镜强度<output id="power"></output><input type="range" id="intensity" min="0" max="100" value="80"></label>
+        <div class="row"><label for="transition">转场方式</label><select id="transition"><option value="auto">自动</option><option value="cut">硬切</option><option value="whip">甩镜</option><option value="planet">小行星</option><option value="roll">翻滚</option></select></div>
+        <label class="row" id="rollLine" hidden title="花飞强度达到 50% 后，在合适的切点自动安排一次翻滚">自动 360° 翻滚<input type="checkbox" role="switch" id="autoRoll" checked></label>
+      </div>
+      <div class="actions">
+        <button id="camera" title="保留现有选段和显式转场，重新计算运镜"><i data-i="camera"></i>仅更新运镜</button>
+        <button class="primary" id="suggest"><i data-i="spark"></i>生成粗剪</button>
+      </div>
+    </div>
+    <div id="single" class="pane" hidden>
+      <div class="fields">
+        <div class="group"><h3 id="clipName"></h3><div id="clipMeta"></div></div>
+        <div class="pair">
+          <label>入点<div class="number"><input type="number" id="in" min="0" step=".01">秒</div></label>
+          <label>出点<div class="number"><input type="number" id="out" min=".01" step=".01">秒</div></label>
+        </div>
+        <div class="row"><label for="join">转场到下一段</label><select id="join"><option value="cut">硬切</option><option value="whip">甩镜</option><option value="planet">小行星</option><option value="roll">翻滚</option></select></div>
+        <label class="row">增稳<input type="checkbox" role="switch" id="stabilize"></label>
+        <label class="row">地平校正<input type="checkbox" role="switch" id="horizon"></label>
+        <div class="row"><label for="lut">D-Log M 还原</label><select id="lut"><option value="auto">自动识别</option><option value="yes">开启</option><option value="no">关闭</option></select></div>
+        <p class="muted">调整时长后，关键帧会按比例重新分布。增稳和地平校正以 DJI Studio 导出为准。</p>
+      </div>
+      <div class="actions"><button id="trim" class="primary">应用片段调整</button></div>
+    </div>
+    <div id="keys" class="pane" hidden>
+      <div class="fields">
+        <div class="row"><label for="keySelect" id="keyTitle">关键帧</label><select id="keySelect"></select></div>
+        <div id="angles"></div>
+        <p class="muted" id="keyHelp"></p>
+      </div>
+      <div class="actions">
+        <button id="deleteKey"><i data-i="trash"></i>删除关键帧</button>
+        <button class="primary" id="addKey"><i data-i="plus"></i>在播放头添加</button>
+      </div>
+    </div>
+  </aside>
+</main>
+<section id="timeline">
+  <div class="heading">
+    <h2>时间线</h2><span class="detail" id="summary"></span>
+    <span class="divide"></span>
+    <button class="icon" id="undo" title="撤销 Ctrl+Z"><i data-i="undo"></i></button>
+    <button class="icon" id="redo" title="重做 Ctrl+Shift+Z"><i data-i="redo"></i></button>
+    <span class="divide"></span>
+    <button class="icon" id="left" title="片段前移"><i data-i="left"></i></button>
+    <button class="icon" id="right" title="片段后移"><i data-i="right"></i></button>
+    <button class="icon" id="edit" title="调整片段"><i data-i="settings"></i></button>
+    <button class="icon" id="remove" title="移除片段 Delete"><i data-i="trash"></i></button>
+    <span class="fill"></span>
+    <button class="icon" id="zoomOut" title="缩小时间线"><i data-i="minus"></i></button>
+    <input id="zoom" aria-label="时间线缩放" type="range" min="100" max="500" value="100" step="25">
+    <button class="icon" id="zoomIn" title="放大时间线"><i data-i="plus"></i></button>
+    <button class="icon" id="fit" title="适配时间线"><i data-i="fit"></i></button>
+  </div>
+  <div class="tracks">
+    <div class="labels"><span><i data-i="film"></i>视频</span><span><i data-i="path"></i>运镜</span></div>
+    <div id="scroll">
+      <div id="lane"><div id="ruler"></div><div id="clips"></div><div id="motion"></div><div id="needle"></div></div>
+    </div>
+  </div>
+</section>
+<dialog id="dialog"><div class="heading"><h2 id="title"></h2><span class="fill"></span><button class="icon" id="close" title="关闭"><i data-i="close"></i></button></div><div id="body"></div></dialog>
+<div id="toast" hidden role="status"></div>
+<div id="task" hidden role="status"><i class="spinner"></i><span></span></div>
+</body>
+</html>

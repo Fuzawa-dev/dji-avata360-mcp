@@ -3,15 +3,18 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import sys
+from bisect import bisect_right
 from importlib.metadata import version
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from . import draft, follow, gui, install, media, moments, previews, projection as P, render as R, telemetry, track
+from . import (camera, draft, follow, gui, highlights, install, media, moments, previews, projection as P, render as R,
+               telemetry, track, verify)
 from .specs import Clip, Follow, Keyframe, Sighting, View, sequence
 
 INSTRUCTIONS = """\
@@ -29,6 +32,10 @@ for a move with more than two keyframes set smooth=true on the clip.
 Typical flow:
  1. list_footage -> panorama_sheet (find subjects: read their yaw/pitch off the labelled grid)
     -> find_moments for the stretches worth cutting (passes, orbits, turns, dives, low fast runs, long steady runs)
+    For an automatic first cut from one or more flights, use suggest_edit. Reuse its clips and aspect in
+    preview_timeline. It scores flight motion, so check the visible subject and framing in the preview.
+    Use auto_camera on an existing cut for steady nose tracking, FPV banking or freestyle camera moves.
+    A freestyle roll can be disabled with auto_roll=false. Preview the cut before writing a Studio project.
  2. preview_views / preview_path to check framing and moves (these match DJI Studio's render)
     To hold a fixed subject (lighthouse, rock, house) in frame while the aircraft flies past it, do not guess
     keyframes: mark it once (its yaw/pitch at a moment where it is clearly visible) with track_subject, check the
@@ -36,9 +43,12 @@ Typical flow:
     flyby (room ahead, wider at the pass, then a look back), reveal (look down along the flight path, then up
     onto the subject), orbit or center; bank leans the horizon into turns. Pass the output's aspect to
     preview_path: the framing and comfort limits depend on it.
- 3. dji_new_project -> dji_write_timeline -> dji_read_project. Only change one of the user's existing projects
+ 3. preview_timeline to check cuts and transitions across clips before writing anything.
+    dji_new_project -> dji_write_timeline -> dji_read_project. Only change one of the user's existing projects
     when they ask for it; that project must be closed in DJI Studio first (dji_close_project).
- 4. dji_export to render with DJI Studio, or render_draft for a quick ffmpeg draft.
+ 4. dji_export to render with DJI Studio, or render_draft for a quick ffmpeg draft. After writing a
+    timeline, pass its returned duration and clip count to dji_export as expected_duration and expected_clips.
+    Check a finished MP4 or MOV with verify_export. Use full_decode for frame and audio decoding checks.
 Between keyframes the camera takes the short way round; add keyframes in between for longer turns.
 DJI Studio is driven in the background. If a step reports that the mouse pointer rests on its window, ask
 the user to move it. A clip's `transition` (whip, planet, roll) moves the camera across the cut to the next
@@ -99,12 +109,17 @@ def panorama_sheet(file: str, times: list[float] | None = None, count: int = 4,
     Use it to find where things are: a subject under the "+90" line is at yaw 90, etc.
     Give `times` (seconds) or let it spread `count` frames between `start` and `end`.
     """
-    info = media.probe(file)
-    if not times:
-        a = 0.5 if start is None else start
-        b = info.duration - 0.5 if end is None else end
+    info = media.require_osv(file)
+    if times is None:
+        margin = min(0.5, info.duration / 4)
+        a = start if start is not None else (margin if end is None else min(margin, end / 2))
+        b = end if end is not None else max((info.duration + a) / 2, info.duration - margin)
+        if not 0 <= a <= b <= info.duration + 0.005:
+            raise ValueError(f"expected 0 <= start <= end <= {info.duration:.3f}s")
         count = max(1, min(12, count))
-        times = [round(a + (b - a) * i / max(1, count - 1), 2) for i in range(count)] if count > 1 else [a]
+        times = np.linspace(a, b, count if b > a else 1).round(4).tolist()
+    if not 1 <= len(times) <= 12 or any(not 0 <= t <= info.duration + 0.005 for t in times):
+        raise ValueError(f"give 1 to 12 times between 0 and {info.duration:.3f}s")
     im = previews.panorama_sheet(file, times, 1024 if len(times) > 1 else 1600)
     return [f"{info.path} ({info.duration:.1f}s). Tiles left-to-right, top-to-bottom at t={times}. "
             "Vertical lines: DJI yaw (+ left / - right), horizontal: pitch.", _img(im)]
@@ -129,6 +144,52 @@ def find_moments(file: str, sightings: list[Sighting] | None = None, count: int 
 
 
 @tool
+def suggest_edit(files: list[str], target_seconds: float = 30, shot_seconds: float = 5,
+                 aspect: str = "16:9", transition: Literal["cut", "whip", "planet", "roll", "auto"] = "cut",
+                 camera_style: Literal["steady", "fpv", "freestyle"] = "steady", intensity: float = 0.8) -> str:
+    """Plan a rough cut from 1–32 OSV paths, without opening Studio or writing any files.
+
+    target_seconds: 1–180. shot_seconds: preferred shot length (2–20). Selects distinct flight highlights
+    in input and source time order. Camera follows the aircraft heading, with gentler pans in portrait.
+    Generic selections fill gaps when GPS highlights run out. Inspect notes and skipped files.
+    For banking use camera_style=fpv. For a stronger move and at most one 360-degree roll use
+    camera_style=freestyle, transition=auto, intensity=0.5–1. Explicit roll affects EVERY suitable cut.
+    Pass clips and aspect unchanged to preview_timeline or render_draft, or use aspect as ratio in
+    dji_write_timeline. Timings are before rounding to output frames.
+    """
+    if not 0 <= intensity <= 1:
+        raise ValueError("intensity must be between 0 and 1")
+    plan = highlights.suggest(files, target_seconds, shot_seconds, aspect, "cut" if transition == "auto" else transition)
+    if plan["clips"] and camera_style != "steady":
+        motion = camera.plan([Clip.model_validate(c) for c in plan["clips"]], aspect, camera_style, intensity,
+                             transition == "auto", selections=plan["selections"])
+        plan["clips"] = motion["clips"]
+        plan["notes"].extend(motion["notes"])
+        plan.update(style=camera_style, intensity=intensity)
+        if len(plan["selections"]) == 1 and len(motion["moves"]) == 2:
+            plan["selections"].append({**plan["selections"][0], **motion["moves"][1]})
+        for selection, move in zip(plan["selections"], motion["moves"]):
+            if "roll_at" in move:
+                selection["roll_at"] = move["roll_at"]
+    return _json(plan)
+
+
+@tool
+def auto_camera(clips: list[Clip], aspect: str = "16:9", style: Literal["steady", "fpv", "freestyle"] = "fpv",
+                intensity: float = 0.8, auto_roll: bool = True) -> str:
+    """Generate virtual camera moves for existing OSV cuts, including clips from suggest_edit.
+
+    Pass just file/in/out or full clips. Replaces manual keyframes in the returned copy, preserving subject
+    tracking, cuts, LUTs and explicit effects. No file or Studio project is changed. Use the returned clips
+    and aspect with preview_timeline or render_draft. Steady follows the aircraft nose. FPV banks in turns.
+    Freestyle adds stronger banking, dives and reveals. With auto_roll and intensity >= 0.5 it can place
+    one 360-degree roll across a free cut between shots >= 2.5 s. A single shot >= 5 s splits into
+    two adjacent parts of the same source for a continuous roll. Intensity 0–1, 0 gives steady framing.
+    """
+    return _json(camera.plan(clips, aspect, style, intensity, auto_roll))
+
+
+@tool
 def track_subject(file: str, t: float, yaw: float, pitch: float, start: float, end: float, count: int = 5) -> list:
     """Find a fixed subject (lighthouse, rock, house) through a stretch of footage from one mark, and return
     sightings to pass to `follow`.
@@ -139,7 +200,9 @@ def track_subject(file: str, t: float, yaw: float, pitch: float, start: float, e
     flight path puts it. If a red cross sits on something else, mark the subject again at another moment.
     start/end: seconds into the file, at most 120 s apart.
     """
-    info = media.probe(file)
+    if not all(math.isfinite(x) for x in (t, yaw, pitch, start, end)) or not -90 <= pitch <= 90:
+        raise ValueError("use finite times and angles, with pitch between -90 and 90 degrees")
+    info = media.require_osv(file)
     start, end = max(0.0, start), min(end, info.duration - 0.1)
     if not start < end:
         raise ValueError(f"start must be before end (the file is {info.duration:.1f}s long)")
@@ -173,12 +236,13 @@ def preview_views(file: str, views: list[View], aspect: str = "16:9") -> list:
 
     Up to 12 views, e.g. to compare framings of one moment or one framing over time.
     """
-    tiles, cache = [], {}
-    for v in views[:12]:
-        if v.t not in cache:
-            cache[v.t] = previews.world_equirect(file, v.t, 2048)
-        tiles.append(previews.view_tile(file, v.t, v.view(), aspect, 640 if len(views) > 1 else 1280, eq=cache[v.t]))
-    a, b = (float(x) for x in aspect.replace("/", ":").split(":"))
+    if not 1 <= len(views) <= 12:
+        raise ValueError("give 1 to 12 views")
+    duration = media.require_osv(file).duration
+    if any(v.t > duration + 0.005 for v in views):
+        raise ValueError(f"view time exceeds file duration ({duration:.3f}s)")
+    tiles = [previews.view_tile(file, v.t, v.view(), aspect, 640 if len(views) > 1 else 1280) for v in views]
+    a, b = tiles[0].size
     n = len(tiles)
     cols = min(n, 6) if a < b else (1 if n == 1 else 2 if n <= 4 else 3)
     return [f"{len(tiles)} view(s) of {file}", _img(previews.grid(tiles, cols))]
@@ -193,6 +257,10 @@ def preview_path(file: str, source_in: float, source_out: float, keyframes: list
     drifts off, add or correct a sighting near that time.
     """
     clip = Clip(file=file, in_=source_in, out=source_out, keyframes=keyframes or [], follow=follow, smooth=smooth)
+    notes = []
+    clip = clip.trimmed(1, notes)
+    source_out = clip.out
+    w, h = previews.aspect_size(aspect, 560)
     shot = clip.shot(aspect)
     kfs, report = (shot.keyframes, shot.report) if shot else clip.path(aspect)
     count = max(2, min(16, count))
@@ -206,12 +274,65 @@ def preview_path(file: str, source_in: float, source_out: float, keyframes: list
             st, sy, sp = shot.subject
             previews.cross(tile, v, float(np.interp(tr, st, sy)), float(np.interp(tr, st, sp)))
         tiles.append(tile)
-    portrait = aspect.replace("/", ":").split(":")
-    cols = 4 if float(portrait[0]) >= float(portrait[1]) else 8
+    cols = 4 if w >= h else 8
     note = f"Path over {source_out - source_in:.1f}s ({count} samples)"
     if report:
         note += f". Following the subject: {json.dumps(report, ensure_ascii=False)}"
-    return [note, _img(previews.grid(tiles, min(cols, count)))]
+    return [" ".join([note, *notes]), _img(previews.grid(tiles, min(cols, count)))]
+
+
+def _timeline_times(edges: list[float]) -> list[float]:
+    """Keep both sides of each cut when possible, within a 16-tile sheet."""
+    n = len(edges) - 1
+    if n > 8:
+        return [(edges[i] + edges[i + 1]) / 2 for i in np.linspace(0, n - 1, min(n, 16), dtype=int)]
+    times = []
+    for start, end in zip(edges, edges[1:]):
+        last = max(start, end - 1 / 30)
+        times.append(start)
+        if n <= 5 and last > start:
+            times.append((start + last) / 2)
+        if last > start:
+            times.append(last)
+    return times
+
+
+@tool
+def preview_timeline(clips: list[Clip], aspect: str = "16:9", times: list[float] | None = None) -> list:
+    """Check a multi-clip edit, including follow, LUT and transitions, without writing a project.
+
+    Same clips as render_draft. Give 1-16 times in seconds on the combined timeline (a cut belongs
+    to the incoming clip), or omit for a contact sheet across the edit. Returns clip numbers,
+    source times and camera angles. Times precede Studio's rounding to project frames.
+    """
+    w, h = previews.aspect_size(aspect, 512)
+    plan, notes = sequence(clips, aspect)
+    edges = [0.0]
+    for item in plan:
+        edges.append(round(edges[-1] + item.clip.length, 9))
+    if times is None:
+        times = _timeline_times(edges)
+    if not 1 <= len(times) <= 16 or any(not 0 <= t < edges[-1] for t in times):
+        raise ValueError(f"give 1 to 16 timeline times in [0, {edges[-1]:g}) seconds")
+    tiles, samples = [], []
+    for t in times:
+        i = bisect_right(edges, t) - 1
+        item = plan[i]
+        c, local = item.clip, t - edges[i]
+        v = P.view_at(item.keyframes, local)
+        source = c.in_ + local
+        tiles.append(previews.view_tile(c.file, source, v, aspect, 512, f"#{i + 1}  {t:.3f}s  src {source:.3f}s",
+                                        boost=c.dlogm_lut))
+        samples.append({"clip": i + 1, "t": round(t, 6), "source": round(source, 6), **v.as_dict()})
+    if any(not c.stabilize or not c.horizon_correct for c in clips):
+        notes.append("Preview always uses gyro levelling, even when disabled in Studio.")
+    result = {"duration": edges[-1], "cuts": edges[1:-1], "samples": samples, "notes": notes}
+    n = len(tiles)
+    if w < h:
+        cols = {8: 4, 9: 3, 10: 5, 15: 5}.get(n, min(6, n))
+    else:
+        cols = min(n, 3 if n in (5, 6, 9) else 4)
+    return [_json(result), _img(previews.grid(tiles, cols))]
 
 
 @tool
@@ -222,8 +343,11 @@ def render_draft(clips: list[Clip], output: str, aspect: str = "16:9", long_side
     Takes the same clips as dji_write_timeline. use_proxy=True renders from the low-res .LRF (fast, soft).
     An existing file is only replaced with overwrite=True. For the final video use dji_export.
     """
-    paths, _, notes = sequence(clips, aspect)
-    rc = [R.RenderClip(c.file, c.in_, c.out, kfs) for c, kfs in zip(clips, paths)]
+    previews.aspect_size(aspect, long_side)
+    plan, notes = sequence(clips, aspect)
+    rc = [R.RenderClip(p.clip.file, p.clip.in_, p.clip.out, p.keyframes, p.clip.dlogm_lut) for p in plan]
+    if any(not c.stabilize or not c.horizon_correct for c in clips):
+        notes.append("Draft always uses gyro levelling, even when disabled in Studio.")
     result = R.render(rc, output, aspect, long_side, use_proxy=use_proxy, overwrite=overwrite)
     return _json({**result, **({"notes": notes} if notes else {})})
 
@@ -232,10 +356,22 @@ def render_draft(clips: list[Clip], output: str, aspect: str = "16:9", long_side
 
 @tool
 def dji_list_projects() -> str:
-    """DJI Studio projects (id, name, length, last change, whether open in DJI Studio now)."""
-    warning = install.version_warning()
-    return _json({"studio_running": draft.studio_running(), "studio_version": install.version(),
-                  **({"warning": warning} if warning else {}), "projects": [p.as_dict() for p in draft.list_projects()]})
+    """Projects, open tabs, installed Studio version and the version actually running."""
+    warnings = [install.version_warning()]
+    installed, running = install.version(), gui.running_version()
+    if installed and running and installed != running:
+        warnings.append(f"DJI Studio {running} is running. The newest installed version is {installed}.")
+    projects = [p.as_dict() for p in draft.list_projects()]
+    try:
+        opened = draft.verified_open_ids()
+    except RuntimeError as e:
+        opened = None
+        warnings.append(str(e))
+    for p in projects:
+        p["open_in_studio"] = p["id"] in opened if opened is not None else None
+    warning = " ".join(w for w in warnings if w)
+    return _json({"studio_running": draft.studio_running(), "studio_version": installed, "running_version": running,
+                  **({"warning": warning} if warning else {}), "projects": projects})
 
 
 @tool
@@ -262,18 +398,23 @@ def dji_write_timeline(project_id: int, clips: list[Clip], ratio: str | None = N
     ratio: "16:9", "9:16", "1:1"... (None keeps the project's). Other tracks (music etc.) are kept.
     The project must not be open in DJI Studio. The previous draft is backed up first.
     """
-    if ratio:
+    snapshot = draft.load_for_write(project_id)
+    if ratio is not None:
+        draft.parse_ratio(ratio)
         aspect = ratio
     else:
-        r = draft.summarize(draft.load(project_id)[1]).get("ratio") or [16, 9]
+        r = draft.summarize(snapshot[1]).get("ratio") or [16, 9]
         aspect = f"{r[0]}:{r[1]}"
-    paths, reports, notes = sequence(clips, aspect)
-    specs = [draft.ClipSpec(c.file, c.in_, c.out, [{"t": k.t, "ease": k.ease, **k.view.as_dict()} for k in kfs],
-                            c.stabilize, c.horizon_correct, c.dlogm_lut) for c, kfs in zip(clips, paths)]
-    result = draft.write_timeline(project_id, specs, ratio, dry_run=dry_run)
-    for i, report in enumerate(reports):
-        if report:
-            result["clips"][i]["follow"] = report
+    plan, notes = sequence(clips, aspect)
+    specs = []
+    for item in plan:
+        c = item.clip
+        keys = [{"t": k.t, "ease": k.ease, **k.view.as_dict()} for k in item.keyframes]
+        specs.append(draft.ClipSpec(c.file, c.in_, c.out, keys, c.stabilize, c.horizon_correct, c.dlogm_lut))
+    result = draft.write_timeline(project_id, specs, ratio, dry_run=dry_run, snapshot=snapshot)
+    for i, item in enumerate(plan):
+        if item.report:
+            result["clips"][i]["follow"] = item.report
     if notes:
         result["notes"] = notes
     return _json(result)
@@ -319,7 +460,8 @@ def dji_close_project(project_id: int) -> str:
 
 @tool
 def dji_export(project_id: int, name: str | None = None, panorama: bool = False, resolution: str | None = None,
-               fps: int | None = None, bitrate: str | None = None, wait_seconds: int = 300) -> str:
+               fps: int | None = None, bitrate: str | None = None, wait_seconds: int = 300,
+               expected_duration: float | None = None, expected_clips: int | None = None) -> str:
     """Export a project with DJI Studio, to the export folder set in DJI Studio.
 
     panorama=False: the reframed video. resolution 720P/1080P/2.7K/4K, fps 24/25/30/48/50/60, bitrate 较低/推荐.
@@ -327,12 +469,32 @@ def dji_export(project_id: int, name: str | None = None, panorama: bool = False,
     bitrate.
     Asking for a value DJI Studio does not offer is an error that lists those it does.
     Anything left out keeps DJI Studio's last-used value; DJI Studio remembers what you set.
-    Returns when finished or after wait_seconds; then poll dji_export_status.
+    Set expected_duration (seconds) and expected_clips to check the main track before opening and again
+    before confirming export. Use dji_write_timeline's actual rounded duration. If the export finishes
+    within wait_seconds its duration is also checked when supplied. Otherwise poll dji_export_status
+    and run verify_export on the finished file.
     """
+    draft.check_export_cut(project_id, expected_duration, expected_clips)
     with gui.studio() as st:
-        job = gui.start_export(st, project_id, name, panorama, resolution, fps, bitrate)
+        job = gui.start_export(st, project_id, name, panorama, resolution, fps, bitrate, expected_duration, expected_clips)
     done = gui.wait_export(job["job"], wait_seconds)
+    if expected_duration is not None and done.get("status") == "done":
+        done["verification"] = verify.check(done["output"], expected_duration)
+        if not done["verification"]["ok"]:
+            done["status"] = "verification_failed"
     return _json({**job, **done})
+
+
+@tool
+def verify_export(file: str, expected_duration: float | None = None, expected_size: str | None = None,
+                  expected_fps: float | None = None, full_decode: bool = False) -> str:
+    """Check a finished local MP4 or MOV. Returns ok, errors, warnings and measured video/audio properties.
+
+    Optional expectations: duration in seconds (one frame tolerance), size e.g. 3840x2160, fps e.g. 29.97
+    (0.01 tolerance). By default only probe metadata. full_decode also decodes the first video track and
+    all audio tracks to check for errors and count video frames. This can take several minutes for 4K.
+    """
+    return _json(verify.check(file, expected_duration, expected_size, expected_fps, full_decode))
 
 
 @tool

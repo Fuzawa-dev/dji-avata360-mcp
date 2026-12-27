@@ -9,15 +9,31 @@ from pathlib import Path
 import psutil
 
 TESTED_VERSIONS = ("1.0.0.30440", "1.2.46.36626")  # writing, opening and exporting projects was checked with these
+_excluded_drives: frozenset[str] = frozenset()
+
+
+def exclude_drives(*drives: str) -> None:
+    """Limit installation discovery in a dedicated process such as the local workbench."""
+    global _excluded_drives, _found
+    _excluded_drives = frozenset(d.upper().rstrip(":") + ":" for d in drives)
+    _found = None
+
+
+def _allowed(path: Path) -> bool:
+    return not _excluded_drives or (
+        path.is_absolute() and len(path.drive) == 2 and path.drive.upper() not in _excluded_drives
+    )
 
 
 def _find() -> Path | None:
     env = os.environ.get("DJI_STUDIO_EXE")
-    if env and Path(env).exists():
+    if env and _allowed(Path(env)) and Path(env).exists():
         return Path(env)
     for p in psutil.process_iter(["name", "exe"]):
         if (p.info["name"] or "").lower() == "dji studio.exe" and p.info["exe"]:
             exe = Path(p.info["exe"])
+            if not _allowed(exe):
+                continue
             launcher = exe.parent.parent / "DJI Studio.exe"
             return launcher if launcher.exists() else exe
     for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
@@ -30,13 +46,15 @@ def _find() -> Path | None:
                             with winreg.OpenKey(k, winreg.EnumKey(k, i)) as sk:
                                 if "DJI Studio" in winreg.QueryValueEx(sk, "DisplayName")[0]:
                                     loc = Path(winreg.QueryValueEx(sk, "InstallLocation")[0]) / "DJI Studio.exe"
-                                    if loc.exists():
+                                    if _allowed(loc) and loc.exists():
                                         return loc
                         except OSError:
                             continue
             except OSError:
                 continue
     for drive in "CDEFG":
+        if drive + ":" in _excluded_drives:
+            continue
         for base in ("", "Program Files/"):
             p = Path(f"{drive}:/{base}DJI Studio/DJI Studio.exe")
             if p.exists():

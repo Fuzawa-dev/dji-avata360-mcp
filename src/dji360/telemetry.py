@@ -15,6 +15,7 @@ import json
 import math
 import struct
 from dataclasses import replace
+from functools import lru_cache
 
 import numpy as np
 
@@ -88,9 +89,14 @@ def _packets(path: str, first: bool = False) -> tuple[list[float], list[bytes]]:
     rows = [l.split(",")[:2] for l in r.stdout.splitlines() if l.strip()][:1 if first else None]
     times = [float(a) for a, _ in rows]
     sizes = [int(b) for _, b in rows]
-    raw = media.run([media.FFMPEG, "-v", "error", "-i", path, "-map", f"0:{idx}",
-                     *(("-frames:d", "1") if first else ()), "-c", "copy", "-f", "data", "-"],
-                    300, binary=True).stdout
+    if r.returncode or not sizes:
+        raise RuntimeError(f"cannot read metadata index of {path}: {r.stderr.strip()[:300]}")
+    data = media.run([media.FFMPEG, "-v", "error", "-i", path, "-map", f"0:{idx}",
+                      *(("-frames:d", "1") if first else ()), "-c", "copy", "-f", "data", "-"],
+                     300, binary=True)
+    raw = data.stdout
+    if data.returncode or len(raw) != sum(sizes):
+        raise RuntimeError(f"incomplete metadata in {path}: {data.stderr.decode('utf-8', 'replace')[-300:]}")
     out, o = [], 0
     for s in sizes:
         out.append(raw[o:o + s]); o += s
@@ -220,10 +226,14 @@ def heading_deg(q) -> float:
     return float(np.degrees(np.arctan2(R[1, 0], R[0, 0])))
 
 
+def source_stamps(path: str) -> tuple[tuple, tuple | None]:
+    """Telemetry may come from the OSV, its proxy, or both."""
+    lrf = media.sidecar(path, ".LRF") if path.lower().endswith(".osv") else None
+    return media.file_stamp(path), media.file_stamp(lrf) if lrf else None
+
+
 class Attitude:
     """Camera attitude lookup for one clip, cached per file. Times are frame times in the original (.OSV)."""
-
-    _cache: dict[str, "Attitude"] = {}
 
     def __init__(self, path: str):
         s = attitude_series(path)
@@ -242,10 +252,12 @@ class Attitude:
 
     @classmethod
     def of(cls, path: str) -> "Attitude":
-        key = media.norm(path).lower()
-        if key not in cls._cache:
-            cls._cache[key] = cls(path)
-        return cls._cache[key]
+        return cls._cached(*source_stamps(path))
+
+    @classmethod
+    @lru_cache(maxsize=16)
+    def _cached(cls, source: tuple, proxy: tuple | None) -> "Attitude":
+        return cls(source[0])
 
     def _quat_at(self, t: float) -> np.ndarray:
         return np.array([np.interp(t, self._tq, self._q[:, i]) for i in range(4)])

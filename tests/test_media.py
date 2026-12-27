@@ -1,4 +1,5 @@
 """Which frame is on screen when, and what happens with files that cannot be read."""
+import json
 import shutil
 import subprocess
 from fractions import Fraction
@@ -6,7 +7,7 @@ from fractions import Fraction
 import numpy as np
 import pytest
 
-from dji360 import media, render
+from dji360 import media, render, telemetry
 
 
 @pytest.mark.parametrize("t, want", [(0, 0), (0.016, 0), (0.0167, 1), (1.0, 59), (1.001, 60), (99, 599)])
@@ -67,3 +68,63 @@ def test_one_broken_file_does_not_hide_the_others(monkeypatch, tmp_path):
     assert [g.path[-5:] for g in good] == ["a.OSV"]
     assert {b["path"][-5:]: b["error"] for b in bad} == {
         "b.osv": "damaged or unfinished recording", "c.OSV": "Permission denied", "d.OSV": "no 360° video in this file"}
+
+
+def test_cache_tracks_file_replacements_and_sidecars(tmp_path, monkeypatch):
+    path = tmp_path / "a.OSV"
+    path.write_bytes(b"original")
+    calls = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(cmd[0])
+        if cmd[0] == media.FFMPEG:
+            return subprocess.CompletedProcess(cmd, 0, bytes(96), b"")
+        data = {"streams": [{"codec_type": "video", "width": 3840, "height": 3840,
+                             "r_frame_rate": "30/1", "nb_frames": "60"}] * 2, "format": {"duration": "2"}}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
+
+    monkeypatch.setattr(media, "run", fake_run)
+    monkeypatch.setattr(telemetry.Attitude, "__init__", lambda self, path: None)
+    src = str(path)
+    first = telemetry.Attitude.of(src)
+    assert media.probe(src).color_mode is None
+    path.with_suffix(".SRT").write_text("color_md: dlog_m")
+    assert media.require_osv(src).color_mode == "dlog_m"
+    frame = media.dual_fisheye_frame(src, 0.01, lens=4)[0]
+    assert media.dual_fisheye_frame(src, 0.02, lens=4)[0] is frame
+    assert first is telemetry.Attitude.of(src)
+    assert calls == [media.FFPROBE, media.FFMPEG]
+    path.write_bytes(b"changed recording")
+    media.probe(src)
+    assert media.dual_fisheye_frame(src, 0.01, lens=4)[0] is not frame
+    assert calls.count(media.FFPROBE) == 2 and calls.count(media.FFMPEG) == 2
+    second = telemetry.Attitude.of(src)
+    assert first is not second
+    path.with_suffix(".LRF").write_bytes(b"proxy")
+    assert second is not telemetry.Attitude.of(src)
+    assert media.probe(src).lrf and calls.count(media.FFPROBE) == 2
+
+
+def test_last_pair_of_lens_frames_sets_duration(monkeypatch, tmp_path):
+    path = tmp_path / "short.OSV"
+    path.touch()
+    lens = {"codec_type": "video", "width": 3840, "height": 3840, "r_frame_rate": "30000/1001"}
+    data = {"streams": [{"codec_type": "audio"}, dict(lens, nb_frames="302"), dict(lens, nb_frames="301")],
+            "format": {"duration": "10.078"}}
+    monkeypatch.setattr(media, "_probe_video", lambda stamp: data)
+    assert media.probe(path).duration == pytest.approx(301 * 1001 / 30000)
+    assert media.frame_grid(path) == (Fraction(30000, 1001), 302)
+
+
+def test_timeout_does_not_hide_good_files(tmp_path, monkeypatch):
+    for name in ("a.OSV", "b.OSV"):
+        (tmp_path / name).touch()
+
+    def probe(path):
+        if path.endswith("a.OSV"):
+            raise subprocess.TimeoutExpired("ffprobe", 60)
+        return media.OsvInfo(path, 2, 30, 3840, 2, None, None, None, None, 1)
+
+    monkeypatch.setattr(media, "probe", probe)
+    good, bad = media.list_osv(str(tmp_path))
+    assert len(good) == len(bad) == 1 and "timed out" in bad[0]["error"]

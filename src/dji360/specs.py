@@ -1,6 +1,7 @@
 """What the tools accept. Unknown fields and impossible values are rejected, so a typo cannot pass unnoticed."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -116,24 +117,42 @@ class Clip(_Strict):
         ks = [P.Keyframe(d["t"], P.View(d["yaw"], d["pitch"], d["roll"], d["fov"], d["distortion"]), d["ease"]) for d in dicts]
         return (P.smooth_path(ks) if self.smooth else ks), None
 
+    def trimmed(self, index: int, notes: list[str]) -> "Clip":
+        """Clamp to the recording before computing follow paths, transitions or frame counts."""
+        end = media.require_osv(self.file).duration
+        if self.in_ >= end:
+            raise ValueError(f"clip {index} starts at {self.in_:g}s, outside {self.file} ({end:.3f}s)")
+        if self.follow and any(s.t > end + 0.05 for s in self.follow.sightings):
+            raise ValueError(f"clip {index} has a sighting past the end of {self.file} ({end:.3f}s)")
+        if self.out <= end:
+            return self
+        if self.out - end > 0.005:
+            notes.append(f"clip {index} stops at {end:.3f}s, the end of its file, not at {self.out:g}s")
+        # As with a trimmed Studio clip, keep keys beyond the cut for interpolation.
+        return self.model_copy(update={"out": end})
 
-def sequence(clips: list[Clip], aspect: str = "16:9") -> tuple[list[list[P.Keyframe]], list[dict | None], list[str]]:
-    """Keyframes of every clip with the transitions between them applied, reports, and notes."""
-    paths, reports, notes, lengths = [], [], [], []
-    for i, c in enumerate(clips):
-        kfs, report = c.path(aspect)
-        paths.append(kfs)
-        reports.append(report)
-        end = min(c.out, media.probe(c.file).duration)
-        if end < c.out - 0.05:
-            notes.append(f"clip {i + 1} stops at {end:.2f}s, the end of its file, not at {c.out:g}s")
-        lengths.append(end - c.in_)
-    for i, c in enumerate(clips):
+
+@dataclass
+class PlannedClip:
+    clip: Clip
+    keyframes: list[P.Keyframe]
+    report: dict | None
+
+
+def sequence(clips: list[Clip], aspect: str = "16:9") -> tuple[list[PlannedClip], list[str]]:
+    """A shared cut for preview, draft rendering and DJI Studio, including transitions."""
+    if not clips:
+        raise ValueError("clips is empty")
+    notes = []
+    trimmed = [c.trimmed(i, notes) for i, c in enumerate(clips, 1)]
+    plan = [PlannedClip(c, *c.path(aspect)) for c in trimmed]
+    for i, c in enumerate(trimmed):
         if c.transition == "cut":
             continue
         if i == len(clips) - 1:
             notes.append(f"the last clip's '{c.transition}' transition was ignored: no clip follows it")
             continue
-        paths[i], paths[i + 1] = shots.join(paths[i], lengths[i], paths[i + 1], lengths[i + 1], c.transition,
-                                            c.transition_seconds)
-    return paths, reports, notes
+        a, b = plan[i], plan[i + 1]
+        a.keyframes, b.keyframes = shots.join(a.keyframes, c.length, b.keyframes, b.clip.length, c.transition,
+                                              c.transition_seconds)
+    return plan, notes

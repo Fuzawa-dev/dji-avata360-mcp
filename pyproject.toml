@@ -1,6 +1,6 @@
 [project]
 name = "dji-avata360-mcp"
-version = "0.5.0"
+version = "0.7.0"
 description = "Unofficial MCP server: let an AI agent edit DJI Avata 360 panoramic video through DJI Studio"
 readme = "README.md"
 license = "MIT"
@@ -16,6 +16,8 @@ dependencies = [
   "pillow",
   "pydantic>=2",
   "psutil",
+  "starlette>=0.49",
+  "uvicorn>=0.34",
   "uiautomation",
   "winrt-runtime",
   "winrt-Windows.Media.Ocr",

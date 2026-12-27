@@ -111,18 +111,42 @@ def panorama_sheet(path: str, times: list[float], tile_width: int = 1024) -> PIL
 
 
 def aspect_size(aspect: str, long_side: int) -> tuple[int, int]:
-    a, b = (float(x) for x in aspect.replace("/", ":").split(":"))
-    if a >= b:
-        return long_side, int(round(long_side * b / a / 2) * 2)
-    return int(round(long_side * a / b / 2) * 2), long_side
+    try:
+        a, b = (float(x) for x in aspect.replace("/", ":").split(":"))
+        if not (0 < a < math.inf and 0 < b < math.inf):
+            raise ValueError
+    except ValueError:
+        raise ValueError("aspect needs two positive numbers, for example 16:9 or 9:16") from None
+    short = round(long_side * (min(a, b) / max(a, b)) / 2) * 2
+    if short < 2:
+        raise ValueError("aspect or long_side produces a frame smaller than two pixels")
+    return (long_side, short) if a >= b else (short, long_side)
+
+
+def reframe(path: str, t: float, view: P.View, w: int, h: int, boost: bool | None = None) -> np.ndarray:
+    """Project just the requested view, using the same one-pass sampling as render_draft."""
+    att = telemetry.Attitude.of(path)
+    lens = 960 if media.sidecar(path, ".LRF") else 1024
+    raw, at = media.dual_fisheye_frame(path, t, lens=lens, lag=att.lag)
+    rotation, rate = att.cam_matrix(at), att.body_rate(at)
+    maps = P.view_lens_maps(view, rotation, att.ref_heading, w, h, raw.shape[1], raw.shape[0], att.rig, rate)
+    img = P.remap_dual(raw, maps)
+    if boost is None:
+        boost = color.is_log(path)
+    if not boost:
+        return img
+    levels = None
+    if not color.has_lut():
+        # Meter the whole sphere so that looking around at one instant never changes exposure.
+        meter = P.world_equirect_maps(rotation, att.ref_heading, 512, raw.shape[1], raw.shape[0], att.rig, rate)
+        levels = color.log_levels(P.remap_dual(raw, meter))
+    return color.grade(img, levels)
 
 
 def view_tile(path: str, t: float, view: P.View, aspect: str = "16:9", long_side: int = 640,
-              title: str | None = None, eq: np.ndarray | None = None) -> PILImage.Image:
+              title: str | None = None, *, boost: bool | None = None) -> PILImage.Image:
     w, h = aspect_size(aspect, long_side)
-    if eq is None:
-        eq = world_equirect(path, t, 2048)
-    img = P.render_view(eq, view, w, h)
+    img = reframe(path, t, view, w, h, boost)
     im = PILImage.fromarray(img)
     d = ImageDraw.Draw(im)
     _label(d, (4, 4), title or f"t={t:.2f}s yaw {view.yaw:.0f} pitch {view.pitch:.0f} fov {view.fov:.0f}", 13)

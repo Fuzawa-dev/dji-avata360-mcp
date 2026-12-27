@@ -14,6 +14,7 @@ import ctypes.wintypes as w
 import difflib
 import os
 import re
+import stat
 import subprocess
 import threading
 import time
@@ -25,6 +26,7 @@ from typing import Callable
 from PIL import Image, ImageChops
 
 import uiautomation as uia
+import psutil
 
 from . import draft, install
 
@@ -90,6 +92,20 @@ def _find_hwnd() -> int | None:
 
     _user32.EnumWindows(cb, 0)
     return max(found)[1] if found else None
+
+
+def running_version() -> str | None:
+    """Version of the editor window, which can differ from the newest installation."""
+    hwnd = _find_hwnd()
+    if not hwnd:
+        return None
+    pid = w.DWORD()
+    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    try:
+        folder = Path(psutil.Process(pid.value).exe()).parent.name
+    except (OSError, psutil.Error):
+        return None
+    return folder if re.fullmatch(r"\d+(\.\d+)+", folder) else None
 
 
 class Studio:
@@ -302,10 +318,10 @@ class Studio:
         time.sleep(0.06)
         _user32.PostMessageW(hwnd, up, 0, at)
 
-    def click(self, x: int, y: int) -> None:
+    def click(self, x: int, y: int, *, hover: float = 0.08) -> None:
         hwnd = self._target()
         with self._pointer(hwnd, x, y):
-            self._send(hwnd, x, y)
+            self._send(hwnd, x, y, hover=hover)
 
     def right_click(self, x: int, y: int) -> None:
         hwnd = self._target()
@@ -413,14 +429,24 @@ def _is_home(st: Studio) -> bool:
 
 def go_home(st: Studio) -> None:
     _no_dialog(st)
-    menu = min((k for k in st.children() if k.ControlTypeName == "ButtonControl"),
-               key=lambda k: k.BoundingRectangle.left)
-    a, b, c, d = st.rel(menu)
-    st.until(lambda: st.click(c + int(60 * st.s), (b + d) // 2), lambda: _is_home(st), "open the home page")
+    def click_home():
+        # The autosave indicator between Menu and Home can change width, including
+        # after crash recovery. Home sits immediately to the left of the first tab.
+        tabs = st.tabs()
+        if not tabs:
+            raise StudioError("cannot locate the home button: no project tab is visible")
+        a, b, _, d = st.rel(tabs[0])
+        st.click(a - round(42 * st.s), (b + d) // 2)
+
+    st.until(click_home, lambda: _is_home(st), "open the home page")
 
 
 def _no_dialog(st: Studio) -> None:
-    if st.dialogs():
+    dialogs = st.dialogs()
+    if dialogs:
+        if any(k.AutomationId == "confirmBtnForHomeViewConfirm" for dlg in dialogs for k in dlg.GetChildren()):
+            raise StudioError("DJI Studio is asking for a decision on its home page. Check the recovery prompt "
+                              "before continuing. No choice was made.")
         raise StudioError("a dialog is open in DJI Studio; close it first")
 
 
@@ -457,10 +483,53 @@ def _cards(st: Studio) -> list[tuple[int, int, int]]:
     return [(pid, x0 + int(90 * st.s), y0 - int(150 * st.s)) for _, x0, y0, ids in best for pid in ids]
 
 
+def _tab_ids(label: str, names: list[tuple[str, int]]) -> list[int]:
+    """Studio abbreviates long tabs in the middle. Require both visible ends to match exactly."""
+    label = norm_text(label)
+    # On dimmed tabs OCR can merge two dots into a dash. A plain hyphen
+    # is common in project names and must never act as a wildcard.
+    parts = re.fullmatch(r"(.{3,}?)(?:\.{2,}|-\.|\.-)(.{3,})", label)
+    if not parts:
+        return [pid for name, pid in names if label and name == label]
+    start, end = parts.groups()
+    return [pid for name, pid in names if name == label or (
+        len(name) > len(start) + len(end) and name.startswith(start) and name.endswith(end))]
+
+
+def project_tabs(st: Studio) -> list[int]:
+    """Project IDs in visual order, including tabs restored after an abnormal exit."""
+    ids = draft.open_project_ids(strict=True, with_tab_check=True)
+    tabs = st.tabs()
+    if len(ids) == len(tabs) and len(set(ids)) == len(ids):
+        return ids
+    # A recovered tab can stay missing even after more projects have opened.
+    # Only accept exact, unambiguous names. Never use fuzzy card matching here.
+    names = [(norm_text(p.name), p.id) for p in draft.list_projects()]
+    visible = []
+    for tab in tabs:
+        box = st.rel(tab)
+        # Windows OCR can split one character into radicals on a dimmed,
+        # inactive tab. Retry at a larger scale only after a complete miss.
+        readings = []
+        for zoom in (1.0, 1.1, 1.6, 2.0):
+            label = "".join(t for t, _ in st.ocr(box, zoom))
+            readings.append(label)
+            matches = _tab_ids(label, names)
+            if matches:
+                break
+        if len(matches) != 1 or matches[0] in visible:
+            raise StudioError(f"Cannot verify the project tabs after recovery (tab {readings!r}, "
+                              f"{len(matches)} matches). Save and reopen DJI Studio.")
+        visible.append(matches[0])
+    if not set(ids).issubset(visible) or len(st.tabs()) != len(visible):
+        raise StudioError("DJI Studio's open project list is changing. Retry after it finishes saving.")
+    return visible
+
+
 def open_project(st: Studio, pid: int) -> None:
     _no_dialog(st)
-    ids = draft.open_project_ids()
-    if pid in ids and len(st.tabs()) == len(ids):  # already open: select its tab
+    ids = project_tabs(st)
+    if pid in ids:  # already open: select its tab
         st.click_ctrl(st.tabs()[ids.index(pid)])
         st.until(lambda: st.click_ctrl(st.tabs()[ids.index(pid)]),
                  lambda: st.by_id("appBar_exportRectangle") is not None, f"select project {pid}")
@@ -471,16 +540,17 @@ def open_project(st: Studio, pid: int) -> None:
     W = st.rect()[2] - st.rect()[0]
     for _ in range(12):
         for x, y in [(x, y) for cid, x, y in _cards(st) if cid == pid]:
-            before = set(draft.open_project_ids())
+            before = set(project_tabs(st))
             st.until(lambda: st.click(x, y), lambda: st.by_id("appBar_exportRectangle") is not None,
                      f"open project '{name}'", wait=6)
             end = time.time() + 6
-            while time.time() < end and set(draft.open_project_ids()) == before:
+            while time.time() < end and len(st.tabs()) == len(before):
                 time.sleep(0.3)
-            if pid in draft.open_project_ids():
+            after = set(project_tabs(st))
+            if pid in after:
                 time.sleep(1.5)
                 return
-            for wrong in set(draft.open_project_ids()) - before:  # same name, other project
+            for wrong in after - before:  # same name, other project
                 close_project(st, wrong)
             go_home(st)
         st.wheel(W // 2, int(1200 * st.s), -5)
@@ -532,9 +602,13 @@ def duplicate_project(st: Studio, pid: int) -> int:
     while time.time() < end:
         time.sleep(0.5)
         new = [p.id for p in draft.list_projects() if p.id not in before]
-        if new and (draft.draft_dir(new[0])).is_dir():
+        if len(new) > 1:
+            raise StudioError("several new projects appeared. Cannot identify the duplicate, so none was emptied")
+        if new and draft.draft_dir(new[0]).is_dir():
             time.sleep(1.0)
-            return new[0]
+            if {p.id for p in draft.list_projects()} - before == set(new):
+                return new[0]
+            raise StudioError("the project list changed while copying. No project was emptied")
     raise StudioError(f"DJI Studio did not duplicate project {pid}")
 
 
@@ -562,9 +636,13 @@ def rename_project(st: Studio, pid: int, name: str) -> None:
 
 def new_project(st: Studio, name: str, template: int | None = None, ratio: str | None = None) -> int:
     """DJI Studio throws away empty projects when they close, so start from a duplicate and empty it."""
+    if ratio is not None:
+        draft.parse_ratio(ratio)
+    _no_dialog(st)
+    opened = project_tabs(st)
     if template is None:
-        nova = [p for p in draft.list_projects() if p.format == "nova" and not p.open_in_studio] \
-            or [p for p in draft.list_projects() if p.format == "nova"]
+        candidates = [p for p in draft.list_projects() if p.format == "nova"]
+        nova = [p for p in candidates if p.id not in opened] or candidates
         if not nova:
             raise StudioError("create one project with a clip in DJI Studio first; new ones are made from it")
         template = nova[0].id
@@ -577,15 +655,23 @@ def new_project(st: Studio, name: str, template: int | None = None, ratio: str |
 def close_project(st: Studio, pid: int) -> None:
     """Close a project's tab. DJI Studio saves it on close."""
     _no_dialog(st)
-    ids = draft.open_project_ids()
+    ids = project_tabs(st)
     if pid not in ids:
         return
     tabs = st.tabs()
     if len(tabs) != len(ids):
         raise StudioError(f"DJI Studio shows {len(tabs)} tabs but lists {len(ids)} open projects; close the tab by hand")
     _, b, c, d = st.rel(tabs[ids.index(pid)])
-    st.until(lambda: st.click(c - int(37 * st.s), (b + d) // 2),
-             lambda: pid not in draft.open_project_ids(), f"close project {pid}", tries=2, wait=6)
+    # A retry at the old coordinates could close the neighbour after the tabs shifted.
+    st.click(c - int(37 * st.s), (b + d) // 2, hover=0.3)
+    end = time.monotonic() + 8
+    while time.monotonic() < end:
+        if len(st.tabs()) == len(ids) - 1 and pid not in draft.open_project_ids(strict=True, with_tab_check=True):
+            if project_tabs(st) == [x for x in ids if x != pid]:
+                break
+        time.sleep(0.3)
+    else:
+        raise StudioError(f"could not verify that project {pid} closed. Check its tab before retrying.")
     time.sleep(1.0)
 
 
@@ -778,20 +864,56 @@ def export_folder(st: Studio | None = None) -> Path:
     raise StudioError("DJI Studio's export folder is unknown")
 
 
-def export_jobs(limit: int = 5) -> list[dict]:
+def export_jobs(limit: int = 5, *, output_folder: Path | None = None) -> list[dict]:
     """DJI Studio's recent export jobs, newest first."""
     out = []
     for jid, path, state, created in draft._db_rows(
             f"select id, outPath, state, createTime from composeList order by id desc limit {int(limit)}"):
         p = Path(path or "")
+        if output_folder is not None and p.parent != output_folder:
+            continue
+        try:
+            info = p.lstat() if output_folder is not None else p.stat()
+            if output_folder is not None and (stat.S_ISLNK(info.st_mode) or
+                    getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                continue
+            size = info.st_size if stat.S_ISREG(info.st_mode) else 0
+        except OSError:
+            size = 0
         out.append({"job": jid, "output": str(p), "status": {1: "exporting", 2: "done"}.get(state, f"state {state}"),
-                    "started": created, "size_mb": round(p.stat().st_size / 1e6, 1) if p.is_file() else 0})
+                    "started": created, "size_mb": round(size / 1e6, 1)})
     return out
 
 
+def _check_export_dialogs(st: Studio, pid: int) -> None:
+    """Distinguish a duplicated project's offline media bin from missing timeline sources."""
+    dialogs = st.dialogs()
+    if not dialogs:
+        return
+    if len(dialogs) == 1:
+        lines = st.ocr(st.rel(dialogs[0]))
+        if {"链接媒体", "媒体名称", "源地址"}.issubset({t for t, _ in lines}):
+            _, doc = draft.load(pid)
+            assets = [n for n in doc["data"]["nodes"] if n["__type__"] == "Asset" and n.get("type") == 1]
+            files = [Path(n.get("locator", "")) for n in assets]
+            if files and all(p.is_absolute() and p.is_file() for p in files):
+                raise StudioError(f"Studio is asking to link media. All {len(files)} timeline video sources "
+                                  f"of project {pid} exist. Check for unused offline media inherited from "
+                                  "the template in the project bin. Nothing was relinked.")
+            raise StudioError(f"Studio is asking to link media. Check the timeline sources for project {pid} "
+                              "before exporting. Nothing was relinked.")
+    _no_dialog(st)
+
+
 def start_export(st: Studio, pid: int, name: str | None, panorama: bool, resolution: str | None, fps: int | None,
-                 bitrate: str | None) -> dict:
+                 bitrate: str | None, expected_duration: float | None = None, expected_clips: int | None = None,
+                 *, output_folder: Path | None = None) -> dict:
+    def recent():
+        return export_jobs(20, output_folder=output_folder) if output_folder is not None else export_jobs(20)
+
+    _check_export_dialogs(st, pid)
     open_project(st, pid)
+    _check_export_dialogs(st, pid)
     open_export_dialog(st)
     try:
         set_kind(st, panorama)
@@ -805,13 +927,17 @@ def start_export(st: Studio, pid: int, name: str | None, panorama: bool, resolut
         base = re.sub(r'[\\/:*?"<>|]', "_", base)
         base = base[:-4] if base.lower().endswith(".mp4") else base
         # 360° exports go to their own folder, so look everywhere DJI Studio has exported to
-        folders = {export_folder(), Path.home() / "Videos", *(Path(j["output"]).parent for j in export_jobs(50))}
+        folders = ({output_folder} if output_folder is not None else
+                   {export_folder(), Path.home() / "Videos", *(Path(j["output"]).parent for j in export_jobs(50))})
         final, n = base, 2
-        while any((f / f"{final}.mp4").exists() for f in folders):
+        while any(os.path.lexists(f / f"{final}.mp4") for f in folders):
             final, n = f"{base} ({n})", n + 1
         set_name(st, final)
         settings = {k: _row_value(st, k) for k in ("分辨率", "帧率", "码率")}
-        before = {j["job"] for j in export_jobs(20)}
+        before = {j["job"] for j in recent()}
+        draft.check_export_cut(pid, expected_duration, expected_clips)
+        if output_folder is not None and export_folder() != output_folder:
+            raise StudioError("DJI Studio 的保存路径已变更，请重新检查导出位置。")
         st.until(lambda: st.click_ctrl(_confirm(st)[1]), lambda: not _export_open(st), "start the export", wait=5)
     except Exception:
         try:
@@ -821,17 +947,19 @@ def start_export(st: Studio, pid: int, name: str | None, panorama: bool, resolut
         raise
     end = time.time() + 20
     while time.time() < end:
-        new = [j for j in export_jobs(20) if j["job"] not in before]
+        new = [j for j in recent() if j["job"] not in before and
+               (output_folder is None or Path(j["output"]).stem == final)]
         if new:
             return {**new[0], "settings": settings}
         time.sleep(0.5)
     raise StudioError("DJI Studio closed the export dialog but no export job appeared")
 
 
-def wait_export(job: int, seconds: float) -> dict:
+def wait_export(job: int, seconds: float, *, output_folder: Path | None = None) -> dict:
     end = time.time() + seconds
     while True:
-        j = next((x for x in export_jobs(20) if x["job"] == job), None)
+        jobs = export_jobs(20, output_folder=output_folder) if output_folder is not None else export_jobs(20)
+        j = next((x for x in jobs if x["job"] == job), None)
         if j is None or j["status"] != "exporting" or time.time() >= end:
             return j or {"job": job, "status": "unknown"}
         time.sleep(1.5)
