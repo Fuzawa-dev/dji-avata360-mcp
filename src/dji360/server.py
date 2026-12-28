@@ -7,15 +7,17 @@ import math
 import sys
 from bisect import bisect_right
 from importlib.metadata import version
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import numpy as np
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field
 
-from . import (camera, draft, follow, gui, highlights, install, media, moments, previews, projection as P, render as R,
+from . import (camera, draft, follow, gui, install, media, moments, planning, previews, projection as P, render as R,
                telemetry, track, verify)
 from .specs import Clip, Follow, Keyframe, Sighting, View, sequence
+from .curves import MotionCurve
 
 INSTRUCTIONS = """\
 Edit DJI Avata 360 (.OSV) 360° footage. DJI Studio renders the final video; this server lets you see the
@@ -33,9 +35,11 @@ Typical flow:
  1. list_footage -> panorama_sheet (find subjects: read their yaw/pitch off the labelled grid)
     -> find_moments for the stretches worth cutting (passes, orbits, turns, dives, low fast runs, long steady runs)
     For an automatic first cut from one or more flights, use suggest_edit. Reuse its clips and aspect in
-    preview_timeline. It scores flight motion, so check the visible subject and framing in the preview.
+    preview_timeline. Try selection=balanced, quality_filter=balanced, match_peaks=true. Inspect selections,
+    filtered ranges and unknown quality before accepting. Always check visible framing in the preview.
     Use auto_camera on an existing cut for steady nose tracking, FPV banking or freestyle camera moves.
-    A freestyle roll can be disabled with auto_roll=false. Preview the cut before writing a Studio project.
+    Mark keyframes locked=true to keep them. Reapply with auto_roll=false to remove an automatic roll.
+    Preview the cut before writing a Studio project.
  2. preview_views / preview_path to check framing and moves (these match DJI Studio's render)
     To hold a fixed subject (lighthouse, rock, house) in frame while the aircraft flies past it, do not guess
     keyframes: mark it once (its yaw/pitch at a moment where it is clearly visible) with track_subject, check the
@@ -46,7 +50,8 @@ Typical flow:
  3. preview_timeline to check cuts and transitions across clips before writing anything.
     dji_new_project -> dji_write_timeline -> dji_read_project. Only change one of the user's existing projects
     when they ask for it; that project must be closed in DJI Studio first (dji_close_project).
- 4. dji_export to render with DJI Studio, or render_draft for a quick ffmpeg draft. After writing a
+ 4. dji_export to render with DJI Studio, or render_draft for a quick ffmpeg draft. To preview one shot,
+    pass the complete cut to render_draft and set clip_number (1-based). After writing a
     timeline, pass its returned duration and clip count to dji_export as expected_duration and expected_clips.
     Check a finished MP4 or MOV with verify_export. Use full_decode for frame and audio decoding checks.
 Between keyframes the camera takes the short way round; add keyframes in between for longer turns.
@@ -146,47 +151,54 @@ def find_moments(file: str, sightings: list[Sighting] | None = None, count: int 
 @tool
 def suggest_edit(files: list[str], target_seconds: float = 30, shot_seconds: float = 5,
                  aspect: str = "16:9", transition: Literal["cut", "whip", "planet", "roll", "auto"] = "cut",
-                 camera_style: Literal["steady", "fpv", "freestyle"] = "steady", intensity: float = 0.8) -> str:
+                 camera_style: Literal["steady", "fpv", "freestyle"] = "steady", intensity: float = 0.8,
+                 selection: planning.Selection = "classic", quality_filter: planning.QualityFilter = "off",
+                 preset: planning.Preset = "auto", match_peaks: bool = False, auto_roll: bool = True,
+                 curve: MotionCurve | None = MotionCurve()) -> str:
     """Plan a rough cut from 1–32 OSV paths, without opening Studio or writing any files.
 
     target_seconds: 1–180. shot_seconds: preferred shot length (2–20). Selects distinct flight highlights
     in input and source time order. Camera follows the aircraft heading, with gentler pans in portrait.
     Generic selections fill gaps when GPS highlights run out. Inspect notes and skipped files.
+    selection: classic keeps the original ranking, balanced varies shots, action favours energetic manoeuvres,
+    scenic favours smoother moves. quality_filter: balanced or strict samples the picture, rejects suspect
+    ranges and tries alternatives. No source is changed. Review checked, filtered, and selections[].quality.
+    match_peaks aligns selections and moves to measured action. peak is source time, peak_at is timeline time.
     For banking use camera_style=fpv. For a stronger move and at most one 360-degree roll use
     camera_style=freestyle, transition=auto, intensity=0.5–1. Explicit roll affects EVERY suitable cut.
+    Freestyle preset: auto, carve (bank), dive (pull up), reveal (tilt up), rush (speed). auto_roll=false
+    disables automatic rolls independently of the preset.
+    Freestyle curve controls camera progress, not playback speed. Default smooth arc, null for classic.
+    For custom cubic Bezier timing pass {x1:0.38, y1:0.06, x2:0.62, y2:0.94}. Keep motion_curve in clips.
     Pass clips and aspect unchanged to preview_timeline or render_draft, or use aspect as ratio in
     dji_write_timeline. Timings are before rounding to output frames.
     """
-    if not 0 <= intensity <= 1:
-        raise ValueError("intensity must be between 0 and 1")
-    plan = highlights.suggest(files, target_seconds, shot_seconds, aspect, "cut" if transition == "auto" else transition)
-    if plan["clips"] and camera_style != "steady":
-        motion = camera.plan([Clip.model_validate(c) for c in plan["clips"]], aspect, camera_style, intensity,
-                             transition == "auto", selections=plan["selections"])
-        plan["clips"] = motion["clips"]
-        plan["notes"].extend(motion["notes"])
-        plan.update(style=camera_style, intensity=intensity)
-        if len(plan["selections"]) == 1 and len(motion["moves"]) == 2:
-            plan["selections"].append({**plan["selections"][0], **motion["moves"][1]})
-        for selection, move in zip(plan["selections"], motion["moves"]):
-            if "roll_at" in move:
-                selection["roll_at"] = move["roll_at"]
-    return _json(plan)
+    return _json(planning.suggest(files, target_seconds, shot_seconds, aspect, transition, camera_style, intensity,
+                                  selection=selection, quality_filter=quality_filter, preset=preset,
+                                  match_peaks=match_peaks, auto_roll=auto_roll, curve=curve))
 
 
 @tool
 def auto_camera(clips: list[Clip], aspect: str = "16:9", style: Literal["steady", "fpv", "freestyle"] = "fpv",
-                intensity: float = 0.8, auto_roll: bool = True) -> str:
+                intensity: float = 0.8, auto_roll: bool = True, preset: planning.Preset = "auto",
+                match_peaks: bool = False, curve: MotionCurve | None = MotionCurve()) -> str:
     """Generate virtual camera moves for existing OSV cuts, including clips from suggest_edit.
 
-    Pass just file/in/out or full clips. Replaces manual keyframes in the returned copy, preserving subject
-    tracking, cuts, LUTs and explicit effects. No file or Studio project is changed. Use the returned clips
+    Pass just file/in/out or full clips. Keeps locked=true keyframes, subject tracking, cuts, LUTs and
+    explicit effects. Other keyframes are replaced in the returned copy. No file or Studio project is changed.
+    Keep the returned auto_roll and auto_split metadata to undo the automatic roll on the next call.
+    Clear a clip's auto_roll when changing its transition manually. Use the returned clips
     and aspect with preview_timeline or render_draft. Steady follows the aircraft nose. FPV banks in turns.
     Freestyle adds stronger banking, dives and reveals. With auto_roll and intensity >= 0.5 it can place
     one 360-degree roll across a free cut between shots >= 2.5 s. A single shot >= 5 s splits into
     two adjacent parts of the same source for a continuous roll. Intensity 0–1, 0 gives steady framing.
+    Freestyle preset: auto, carve, dive, reveal or rush. match_peaks times the move to recorded flight
+    action where possible. moves[].peak is in source seconds, peak_at is in timeline seconds.
+    Freestyle curve: smooth arcs by default, null for classic, or cubic Bezier handles
+    {x1:0.38, y1:0.06, x2:0.62, y2:0.94}. Keep motion_curve on the returned clips.
     """
-    return _json(camera.plan(clips, aspect, style, intensity, auto_roll))
+    return _json(camera.plan(clips, aspect, style, intensity, auto_roll, preset=preset,
+                             match_peaks=match_peaks, curve=curve))
 
 
 @tool
@@ -337,18 +349,29 @@ def preview_timeline(clips: list[Clip], aspect: str = "16:9", times: list[float]
 
 @tool
 def render_draft(clips: list[Clip], output: str, aspect: str = "16:9", long_side: int = 1920,
-                 use_proxy: bool = False, overwrite: bool = False) -> str:
+                 use_proxy: bool = False, overwrite: bool = False,
+                 clip_number: Annotated[int, Field(strict=True, ge=1)] | None = None) -> str:
     """Quick ffmpeg render of reframed clips (hard cuts) to an .mp4, without DJI Studio.
 
     Takes the same clips as dji_write_timeline. use_proxy=True renders from the low-res .LRF (fast, soft).
+    Supply the full timeline and a 1-based clip_number to render just that shot with its incoming and
+    outgoing transitions and shared colour grade. Omit clip_number to render the entire timeline.
     An existing file is only replaced with overwrite=True. For the final video use dji_export.
     """
+    if clip_number is not None and (type(clip_number) is not int or not 1 <= clip_number <= len(clips)):
+        raise ValueError(f"clip_number must be an integer from 1 to {len(clips)}")
     previews.aspect_size(aspect, long_side)
     plan, notes = sequence(clips, aspect)
     rc = [R.RenderClip(p.clip.file, p.clip.in_, p.clip.out, p.keyframes, p.clip.dlogm_lut) for p in plan]
+    context = {}
+    if clip_number is not None:
+        context["timeline"] = rc
+        rc, clips = [rc[clip_number - 1]], [clips[clip_number - 1]]
     if any(not c.stabilize or not c.horizon_correct for c in clips):
         notes.append("Draft always uses gyro levelling, even when disabled in Studio.")
-    result = R.render(rc, output, aspect, long_side, use_proxy=use_proxy, overwrite=overwrite)
+    result = R.render(rc, output, aspect, long_side, use_proxy=use_proxy, overwrite=overwrite, **context)
+    if clip_number is not None:
+        result.update(clip_number=clip_number, total_clips=len(plan))
     return _json({**result, **({"notes": notes} if notes else {})})
 
 

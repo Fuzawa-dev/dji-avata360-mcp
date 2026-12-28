@@ -457,30 +457,65 @@ def project_name(pid: int) -> str:
     raise StudioError(f"no DJI Studio project with id {pid}")
 
 
-def _cards(st: Studio) -> list[tuple[int, int, int]]:
-    """Project cards visible on the home page: (project id, x, y of the thumbnail centre).
+def _card_candidates(text: str, projects: list[tuple[int, str, str]]) -> tuple[float, set[int]]:
+    """An explicit middle ellipsis requires two matching ends, even if fuzzy matching would pass."""
+    text = norm_text(text)
+    ellipsis = re.search(r"\.{2,}", text) or re.search(r"-\.|\.-", text)
+    if ellipsis:
+        start, end = text[:ellipsis.start()], text[ellipsis.end():]
+        ids = {pid for pid, name, _ in projects if name == text}
+        if len(start) >= 3 and len(end) >= 3:
+            for pid, name, _ in projects:
+                if len(name) <= len(start) + len(end) or not name.endswith(end):
+                    continue
+                # OCR can read the leading 1 of a workbench timestamp as I.
+                # Keep literal matches too, so a real I/1 collision stays ambiguous.
+                prefix = start
+                if (re.fullmatch(r"Avata-\d{4}-\d{6}-[a-f0-9]{6}(?:-副本)?", name)
+                        and re.fullmatch(r"Avata-[I0-9]{1,4}", start)):
+                    prefix = start.replace("I", "1")
+                if name.startswith(prefix):
+                    ids.add(pid)
+        return 1.0, ids
 
-    A label is assigned to the project whose name it resembles most, because OCR misreads
-    brackets and dashes; projects with the same name are all returned.
-    """
-    projects = [(p.id, _bare(norm_text(p.name))) for p in draft.list_projects()]
+    label = _bare(text)
+    exact = {pid for pid, _, bare in projects if label and label == bare}
+    if exact:
+        return 1.0, exact
+    scored = []
+    for pid, name, bare in projects:
+        # Reject the whole reading. Skipping only the apparent truncation could
+        # promote a lower scoring neighbour (e.g. the duplicate) to first place.
+        if len(name) > len(text) and any(name.startswith(text[:i]) and name.endswith(text[i + 1:])
+                                         for i in range(3, len(text) - 3) if text[i] == "-"):
+            return 0, set()
+        scored.append((difflib.SequenceMatcher(None, label, bare).ratio(), pid))
+    score = max((r for r, _ in scored), default=0)
+    return score, {pid for r, pid in scored if r == score}
+
+
+def _cards(st: Studio) -> list[tuple[int, int, int]]:
+    """Only uniquely identified home page cards, as (project id, thumbnail centre x, y)."""
+    projects = [(p.id, norm_text(p.name), _bare(norm_text(p.name))) for p in draft.list_projects()]
     top = int(540 * st.s)
     W, H = st.rect()[2] - st.rect()[0], st.rect()[3] - st.rect()[1]
     best: list[list] = []  # [score, x0, y0, matching ids]; OCR at two sizes, the better reading of a label wins
     for zoom in (1.0, 1.6):
         for text, (x0, y0, x1, y1) in st.ocr((int(500 * st.s), top, W, H), zoom):
-            label = _bare(text)
-            scored = [(difflib.SequenceMatcher(None, label, n).ratio(), pid) for pid, n in projects]
-            score = max((r for r, _ in scored), default=0)
+            score, ids = _card_candidates(text, projects)
             if score < 0.75:
                 continue
-            entry = [score, x0, y0, [pid for r, pid in scored if r == score]]
+            entry = [score, x0, y0, ids]
             same = next((e for e in best if abs(e[1] - x0) < 120 * st.s and abs(e[2] - y0) < 40 * st.s), None)
             if same is None:
                 best.append(entry)
             elif score > same[0]:
                 same[:] = entry
-    return [(pid, x0 + int(90 * st.s), y0 - int(150 * st.s)) for _, x0, y0, ids in best for pid in ids]
+            elif score == same[0] and ids != same[3]:
+                same[3] = set()  # conflicting readings at the same position
+    visible = [pid for _, _, _, ids in best for pid in ids]
+    return [(pid, x0 + int(90 * st.s), y0 - int(150 * st.s)) for _, x0, y0, ids in best if len(ids) == 1
+            for pid in ids if visible.count(pid) == 1]
 
 
 def _tab_ids(label: str, names: list[tuple[str, int]]) -> list[int]:

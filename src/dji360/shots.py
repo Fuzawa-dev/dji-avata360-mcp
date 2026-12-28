@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import follow, projection as P
+from .curves import MotionCurve, progress
 
 STYLES = ("center", "flyby", "reveal", "orbit")
 ZOOM = {"center": 0.0, "flyby": 0.4, "reveal": 0.4, "orbit": 0.0}  # how much the view widens as the subject nears
@@ -208,14 +209,99 @@ def _spin(u: np.ndarray) -> np.ndarray:
     return u ** 3 - u ** 4 / 2
 
 
+def _outside(keys: list[P.Keyframe], start: float, end: float) -> list[P.Keyframe]:
+    """Keep original easing outside a roll. Only a truncated nonlinear span needs resampling."""
+    original = sorted(keys, key=lambda k: k.t)
+    times = [k.t for k in original]
+    knots = [P.Keyframe(start, P.view_at(original, start), P.LINEAR)]
+    knots.extend(k for k in original if start < k.t < end)
+    knots.append(P.Keyframe(end, P.view_at(original, end), P.LINEAR))
+    out = []
+    indices = np.searchsorted(times, [k.t for k in knots[:-1]], side="right")
+    for left, right, i in zip(knots, knots[1:], indices):
+        if i == 0 or i == len(original):
+            out.append(P.Keyframe(left.t, left.view, P.LINEAR))
+            continue
+        ease = original[i - 1].ease
+        if ease not in (2, 3, 4) or (left.t == times[i - 1] and right.t == times[i]):
+            out.append(P.Keyframe(left.t, left.view, ease))
+            continue
+        t = np.linspace(left.t, right.t, max(2, math.ceil((right.t - left.t) * 60) + 1))
+        views = [P.view_at(original, x) for x in t]
+        values = np.array([[v.yaw, v.pitch, v.roll, v.fov, v.distortion] for v in views])
+        out.extend(P.linear_keyframes(t, *values.T, tolerance=.015, anchors=[left, right])[:-1])
+    return out + [knots[-1]]
+
+
+def _flow_roll(a: list[P.Keyframe], a_len: float, b: list[P.Keyframe], b_len: float,
+               d: float, curve: MotionCurve) -> tuple[list[P.Keyframe], list[P.Keyframe]]:
+    """Mirror one acceleration profile around the cut, with a small loop of the optical axis."""
+    u = np.linspace(0, 1, max(12, math.ceil(60 * d)) + 1)  # outer edge to cut, on both sides
+    # A vertical Bezier handle must not jump the camera. Bound the timing
+    # between quadratic ease-in/out, then integrate speed, not the raw angle.
+    phase = .5 * (u + np.clip(progress(u, curve), u ** 2, u * (2 - u)))
+    speed = np.sin(np.pi / 2 * phase)
+    q = np.r_[0., np.cumsum(speed[:-1] + speed[1:])]
+    q /= q[-1]
+    edge_a, edge_b = P.view_at(a, a_len - d), P.view_at(b, d)
+    turn = edge_a.yaw - P.view_at(a, max(0., a_len - d - .3)).yaw
+    sign = 1. if (turn if abs(turn) > .05 else edge_a.roll) >= 0 else -1.
+    # Fade the *edge* bank, not the moving shot's changing roll. The fourth
+    # power makes both sides meet with the same slope and curvature. For an
+    # unusually steep bank, reduce their common slope to keep both monotone.
+    distance = min(180 - sign * edge_a.roll, 180 + sign * edge_b.roll)
+    slope = min(180., 4 / 3 * distance)
+    spin = slope * (1 - q) + (180 - slope) * (1 - q) ** 4
+
+    va, vb = P.view_at(a, a_len), P.view_at(b, 0.)
+    size = min(1., d / .9, min(va.fov, vb.fov) / 60, (90 - max(abs(va.pitch), abs(vb.pitch))) / 15)
+    rise = (1 - np.cos(np.pi * q)) / 2
+    arc = np.sin(np.pi * q)
+    arc[-1] = 0.
+    load = np.sin(np.pi * u) ** 2
+    blend = u * u * (3 - 2 * u)
+    # Match the projected horizon even if the two shots use different lenses.
+    # Separate flights have independent heading references, so never average their yaw.
+    lift, widen = 5. * size, 3. * size
+    pitch = math.radians((va.pitch + vb.pitch) / 2 + lift)
+    half = math.tan(math.radians(min(170., (va.fov + vb.fov) / 2 + widen)) / 2)
+    horizon = math.sin(pitch) / max(1e-8, math.cos(pitch) + (va.distortion + vb.distortion) / 2) / half
+
+    def side(keys, length, edge, pivot, incoming):
+        direction = sign if incoming else -sign
+        boundary, cut = (length - d, length) if incoming else (d, 0.)
+        t = np.linspace(boundary, cut, len(u))
+        views = [P.view_at(keys, x) for x in t]
+        v = np.array([[x.yaw, x.pitch, x.roll, x.fov, x.distortion] for x in views], float)
+        v[:, 0] -= direction * 3.5 * size * arc
+        v[:, 2] = direction * (180 - spin) + edge.roll * (1 - q) ** 4
+        v[:, 3] = np.clip(v[:, 3] + widen * rise - .7 * size * load, 5, 170)
+        target = float(off_centre(horizon, v[-1, 3], 1., pivot.distortion))
+        v[:, 1] = np.clip(v[:, 1] + (target - pivot.pitch - lift) * blend
+                          + lift * rise - 1.65 * size * load, -90, 90)
+        # Keep exact boundary times (including fractional source trims) and
+        # both samples adjacent to the cut so reduction cannot alter the speed.
+        fixed = [P.Keyframe(boundary, edge)]
+        fixed.extend(P.Keyframe(float(t[i]), P.View(*map(float, v[i]))) for i in (1, -2, -1))
+        effect = P.linear_keyframes(t, *v.T, tolerance=.015, anchors=fixed)
+        if incoming:
+            return _outside(keys, 0., boundary)[:-1] + effect
+        return effect[:-1] + _outside(keys, boundary, length)
+
+    return side(a, a_len, edge_a, va, True), side(b, b_len, edge_b, vb, False)
+
+
 def join(a: list[P.Keyframe], a_len: float, b: list[P.Keyframe], b_len: float, kind: str,
-         seconds: float | None = None) -> tuple[list[P.Keyframe], list[P.Keyframe]]:
+         seconds: float | None = None, *, curve: MotionCurve | None = None
+         ) -> tuple[list[P.Keyframe], list[P.Keyframe]]:
     """Move the camera across a hard cut so that it hides: the end of clip a and the start of clip b change."""
     if kind not in TRANSITIONS:
         raise ValueError(f"transition must be one of {('cut', *TRANSITIONS)}")
     d = seconds or TRANSITIONS[kind]
     if d > min(a_len, b_len) / 2:
         raise ValueError(f"a {kind} transition of {d:g}s needs clips of at least {2 * d:g}s on both sides of the cut")
+    if kind == "roll" and curve is not None:
+        return _flow_roll(a, a_len, b, b_len, d, curve)
     ta, va = _sample(a, a_len)
     tb, vb = _sample(b, b_len)
     ua = np.clip((ta - (a_len - d)) / d, 0, 1)  # 0 -> 1 up to the cut
@@ -240,7 +326,8 @@ def join(a: list[P.Keyframe], a_len: float, b: list[P.Keyframe], b_len: float, k
         va[:, 2] = va[:, 2] * (1 - ua * ua * (3 - 2 * ua)) + sgn * 360.0 * _spin(ua)
         vb[:, 2] = vb[:, 2] * (1 - ub * ub * (3 - 2 * ub)) - sgn * 360.0 * _spin(ub)
 
-    def keys(t, v):
-        return P.linear_keyframes(t, v[:, 0], v[:, 1], v[:, 2], v[:, 3], v[:, 4])
-
-    return keys(ta, va), keys(tb, vb)
+    # The 30 fps transition samples can miss a precise turn elsewhere in the shot.
+    # Reinsert the untouched path only after choosing the direction and applying the effect.
+    before = [k for k in a if 0 <= k.t <= a_len - d + 1e-9]
+    after = [k for k in b if d - 1e-9 <= k.t <= b_len + 1e-9]
+    return P.linear_keyframes(ta, *va.T, anchors=before), P.linear_keyframes(tb, *vb.T, anchors=after)

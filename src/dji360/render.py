@@ -22,6 +22,8 @@ import numpy as np
 from . import color, media, projection as P, telemetry
 from .previews import aspect_size, world_equirect
 
+DEFAULT_FPS = "30000/1001"
+
 
 @dataclass
 class RenderClip:
@@ -30,6 +32,8 @@ class RenderClip:
     source_out: float
     keyframes: list[P.Keyframe]
     dlogm_lut: bool | None = None
+    # A separately rendered preview segment may share the timeline's rough grade.
+    boost_levels: tuple[float, float] | None = None
 
 
 def _encoder(w: int, h: int, fps: str) -> list[str]:
@@ -133,19 +137,25 @@ def _clip_frames(clip: RenderClip, src: str, lag: float, proxy: bool, rate: floa
     return seek, (first + shown) / src_rate + lag, pick
 
 
+def level_samples(path: str, clips: list[RenderClip]) -> list[float]:
+    # Reordering the same five samples does not change the shared grade.
+    return sorted([(c.source_in + c.source_out) / 2 for c in clips if media.norm(c.file) == path][:5])
+
+
 def _boost_levels(path: str, clips: list[RenderClip]) -> tuple[float, float]:
     """One set of levels for every clip cut from a file, so the draft neither flickers nor jumps."""
-    mids = [(c.source_in + c.source_out) / 2 for c in clips if media.norm(c.file) == path][:5]
+    mids = level_samples(path, clips)
     ls = [color.log_levels(world_equirect(path, t, 1024, boost=False)) for t in mids]
     return float(np.mean([l[0] for l in ls])), float(np.mean([l[1] for l in ls]))
 
 
 def render(clips: list[RenderClip], out: str, aspect: str = "16:9", long_side: int = 1920,
-           fps: str = "30000/1001", lens: int | None = None, boost: bool | None = None,
-           use_proxy: bool = False, overwrite: bool = False) -> dict:
+           fps: str = DEFAULT_FPS, lens: int | None = None, boost: bool | None = None,
+           use_proxy: bool = False, overwrite: bool = False, *, timeline: list[RenderClip] | None = None) -> dict:
+    """Encode only clips. A parent timeline supplies shared grading samples and protected source paths."""
     if not clips or any(c.source_in < 0 or c.source_out <= c.source_in for c in clips):
         raise ValueError("give at least one clip, each with 0 <= in < out")
-    out_p = _safe_output(out, clips, overwrite)
+    out_p = _safe_output(out, clips if timeline is None else [*clips, *timeline], overwrite)
     w, h = aspect_size(aspect, long_side)
     if min(w, h) <= 0 or w % 2 or h % 2:
         raise ValueError("draft width and height must be positive even numbers")
@@ -169,9 +179,9 @@ def render(clips: list[RenderClip], out: str, aspect: str = "16:9", long_side: i
             log = clip.dlogm_lut if clip.dlogm_lut is not None else boost
             if log is None:
                 log = color.is_log(path)
-            if log and not color.has_lut() and path not in levels:
-                levels[path] = _boost_levels(path, clips)
-            lv = levels.get(path)
+            if log and clip.boost_levels is None and not color.has_lut() and path not in levels:
+                levels[path] = _boost_levels(path, timeline or clips)
+            lv = clip.boost_levels or levels.get(path)
             dur = clip.source_out - clip.source_in
             n = media.output_frames(clip.source_in, clip.source_out, rate)
             lrf = media.sidecar(path, ".LRF")

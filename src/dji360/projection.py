@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from itertools import pairwise
 
 import cv2
 import numpy as np
@@ -66,9 +67,10 @@ def view_at(keyframes: list[Keyframe], t: float) -> View:
     if t >= ks[-1].t:
         return ks[-1].view
     for a, b in zip(ks, ks[1:]):
-        if a.t <= t <= b.t:
-            span = max(1e-9, b.t - a.t)
-            w = ease_value(a.ease, (t - a.t) / span)
+        if t == b.t:
+            return b.view
+        if a.t < t < b.t:
+            w = ease_value(a.ease, (t - a.t) / (b.t - a.t))
             va, vb = a.view, b.view
             return View(*(getattr(va, f) + (getattr(vb, f) - getattr(va, f)) * w
                           for f in ("yaw", "pitch", "roll", "fov", "distortion")))
@@ -96,11 +98,29 @@ def glide(x: np.ndarray, y: np.ndarray, at: np.ndarray, flat_ends: bool = False)
             + s * s * (3 - 2 * s) * y[i + 1] + s * s * (s - 1) * h[i] * m[i + 1])
 
 
-def linear_keyframes(t, yaw, pitch, roll, fov, distortion, tolerance: float = 0.05) -> list[Keyframe]:
-    """As few constant-speed keyframes as keep within `tolerance` degrees of a sampled path."""
+def linear_keyframes(t, yaw, pitch, roll, fov, distortion, tolerance: float = 0.05, *,
+                     anchors: list[Keyframe] | None = None) -> list[Keyframe]:
+    """Simplify within `tolerance` degrees, passing through each anchor at its original time."""
     t = np.asarray(t, float)
-    path = np.column_stack([yaw, pitch, roll, fov, np.asarray(distortion, float) * 50])
-    keep, todo = {0, len(t) - 1}, [(0, len(t) - 1)]
+    values = np.column_stack([yaw, pitch, roll, fov, distortion])
+    fixed = {}
+    if anchors:
+        # Only generated samples use the 0.0001 s grid. An anchor replaces samples in its
+        # tick, but two distinct anchors in the same tick must both survive simplification.
+        def ticks(times):
+            # Match key() exactly, including halfway cases where np.round differs.
+            return np.fromiter((round(float(s), 4) for s in times), dtype=float, count=len(times))
+
+        exact = np.array([k.t for k in anchors])
+        extra = ~np.isin(ticks(t), ticks(exact))
+        views = [[k.view.yaw, k.view.pitch, k.view.roll, k.view.fov, k.view.distortion] for k in anchors]
+        t = np.concatenate((t[extra], exact))
+        order = np.argsort(t)
+        t, values = t[order], np.vstack((values[extra], views))[order]
+        fixed = {int(i): k.view for i, k in zip(np.searchsorted(t, exact), anchors)}
+    path = values * [1, 1, 1, 1, 50.0]
+    keep = {0, len(t) - 1, *fixed}
+    todo = list(pairwise(sorted(keep)))
     while todo:
         a, b = todo.pop()
         if b - a < 2:
@@ -111,19 +131,26 @@ def linear_keyframes(t, yaw, pitch, roll, fov, distortion, tolerance: float = 0.
             c = a + 1 + int(off.argmax())
             keep.add(c)
             todo += [(a, c), (c, b)]
-    return [Keyframe(round(float(t[i]), 4), View(*(round(float(v[i]), 3) for v in (yaw, pitch, roll, fov)),
-                                                 round(float(distortion[i]), 4)), LINEAR) for i in sorted(keep)]
+
+    def key(i):
+        if i in fixed:
+            return Keyframe(float(t[i]), fixed[i], LINEAR)
+        view = View(*(round(float(v), 3) for v in values[i, :4]), round(float(values[i, 4]), 4))
+        return Keyframe(round(float(t[i]), 4), view, LINEAR)
+
+    return [key(i) for i in sorted(keep)]
 
 
-def smooth_path(keyframes: list[Keyframe], step: float = 0.1) -> list[Keyframe]:
+def smooth_path(keyframes: list[Keyframe], step: float = 0.1, *, tolerance: float = 0.05) -> list[Keyframe]:
     """The same move without stopping at the keyframes in the middle; starts and ends gently."""
     ks = sorted(keyframes, key=lambda k: k.t)
     if len(ks) < 3:
         return ks
     x = np.array([k.t for k in ks])
     t = np.linspace(x[0], x[-1], max(2, int(math.ceil((x[-1] - x[0]) / step)) + 1))
+    # Passing through every input also makes changing a lock alone visually neutral.
     return linear_keyframes(t, *(glide(x, [getattr(k.view, f) for k in ks], t, flat_ends=True)
-                                 for f in ("yaw", "pitch", "roll", "fov", "distortion")))
+                                 for f in ("yaw", "pitch", "roll", "fov", "distortion")), tolerance, anchors=ks)
 
 
 def locate(view: View, yaw: float, pitch: float, w: int, h: int) -> tuple[float, float] | None:

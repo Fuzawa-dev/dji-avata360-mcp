@@ -5,6 +5,7 @@ contrast stretch.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
@@ -13,7 +14,6 @@ import numpy as np
 from . import install, media
 
 _N = 128  # 8-bit colours are looked up in a 128-step cube
-_tables: dict[Path, np.ndarray | None] = {}
 
 
 def is_log(path: str) -> bool:
@@ -48,17 +48,24 @@ def _table() -> np.ndarray | None:
     path = install.dlogm_lut()
     if path is None:
         return None
-    if path not in _tables:
-        try:
-            cube = _read_cube(path)
-            for axis in range(3):
-                cube = _upsample(cube, axis)
-            rgba = np.full((_N ** 3, 4), 255, np.uint8)
-            rgba[:, :3] = np.clip(cube * 255 + 0.5, 0, 255).astype(np.uint8).reshape(-1, 3)
-            _tables[path] = rgba.reshape(-1).view(np.uint32)
-        except (OSError, ValueError):
-            _tables[path] = None
-    return _tables[path]
+    try:
+        return _read_table(media.file_stamp(str(path)))
+    except OSError:
+        return None
+
+
+@lru_cache(maxsize=2)
+def _read_table(stamp: tuple[str, int, int]) -> np.ndarray | None:
+    """Reload a LUT replaced in place during a workbench session."""
+    try:
+        cube = _read_cube(Path(stamp[0]))
+        for axis in range(3):
+            cube = _upsample(cube, axis)
+        rgba = np.full((_N ** 3, 4), 255, np.uint8)
+        rgba[:, :3] = np.clip(cube * 255 + 0.5, 0, 255).astype(np.uint8).reshape(-1, 3)
+        return rgba.reshape(-1).view(np.uint32)
+    except (OSError, ValueError):
+        return None
 
 
 def has_lut() -> bool:

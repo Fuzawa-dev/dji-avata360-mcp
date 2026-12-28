@@ -10,6 +10,22 @@ import pytest
 from dji360 import media, render, telemetry
 
 
+@pytest.mark.parametrize("missing", [True, False])
+def test_unusable_proxy_telemetry_falls_back_to_original(monkeypatch, missing):
+    monkeypatch.setattr(media, "sidecar", lambda *args: "copy.LRF")
+    calls = []
+
+    def read(path, proxy):
+        calls.append((path, proxy))
+        if proxy and missing:
+            raise RuntimeError("no djmd metadata stream")
+        return {"cam": [] if proxy else [1], "lag": .02 if proxy else 0}
+
+    monkeypatch.setattr(telemetry, "_read_series", read)
+    assert telemetry.attitude_series("copy.OSV") == {"cam": [1], "lag": 0}
+    assert calls == [("copy.OSV", "copy.LRF"), ("copy.OSV", None)]
+
+
 @pytest.mark.parametrize("t, want", [(0, 0), (0.016, 0), (0.0167, 1), (1.0, 59), (1.001, 60), (99, 599)])
 def test_the_frame_on_screen_is_the_last_that_has_begun(monkeypatch, t, want):
     monkeypatch.setattr(media, "frame_grid", lambda src: (Fraction(60000, 1001), 600))

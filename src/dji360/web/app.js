@@ -2,6 +2,10 @@
 const $ = id => document.getElementById(id);
 const $$ = selector => [...document.querySelectorAll(selector)];
 const paths = {
+  globe:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M3 12h18M12 3c-5 4-5 14 0 18 5-4 5-14 0-18',
+  target:'M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0',
+  segment:'M4 4v16M20 4v16M9 6l8 6-8 6z',
+  lock:'M5 10h14v11H5zM8 10V7a4 4 0 1 1 8 0v3M12 14v3',
   folder:'M3 7V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v2M3 7v12a1 1 0 0 0 1 1h15l3-10H6l-3 9',
   down:'M6 9l6 6 6-6', save:'M4 3h13l4 4v13H3V4zM7 3v6h9V3M7 20v-7h10v7',
   export:'M12 15V3m-5 5 5-5 5 5M4 14v6h16v-6', plus:'M5 12h14M12 5v14', minus:'M5 12h14',
@@ -33,7 +37,11 @@ $$('button[title]').forEach(b => { if (!b.textContent.trim()) b.setAttribute('ar
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const pad = value => String(value).padStart(2,'0');
 const seconds = value => `${pad(Math.floor(value/60))}:${pad(Math.floor(value)%60)}`;
-const timecode = value => seconds(value) + ':' + pad(Math.floor((value % 1) * 30 + 1e-6));
+const timecode = value => {
+  // Fractional source trims can sum to 15.999999999999998 seconds.
+  const frames=Math.floor(value*30+1e-6);
+  return seconds(Math.floor(frames/30))+':'+pad(frames%30);
+};
 const shortName = name => name.replace(/^DJI_(\d{8})\d{6}_(\d+)_D\.OSV$/i, '$1_$2').replace(/\.OSV$/i,'');
 const displayName = name => ({
   'all-flights-cut-070':'山海航拍 · 精选粗剪','coast-one-take-roll':'海上鸟居 · 一镜翻滚',
@@ -56,6 +64,31 @@ let pictureSeq = 0, frameTimer, toastTimer, pictureUrl, dragFrom = -1, scrubbing
 let longSide = 1280, proxy = true, autoplay = false;
 let lastExport;
 let onlySelected=false, keyIndex=0;
+let segment=null;
+const trackReports=new WeakMap();
+function reportRows() {
+  const rows=clips.map(c=>c.follow?trackReports.get(c)??null:null);
+  return rows.some(Boolean)?rows:undefined;
+}
+function restoreReports(rows) {
+  rows?.forEach((report,i)=>{if(report&&clips[i]?.follow)trackReports.set(clips[i],report)});
+}
+function replaceShots(result,keepTracking) {
+  // Automatic motion may change the number of shots. Match tracked shots by content.
+  const fingerprint=c=>JSON.stringify([c.file,c.in,c.out,c.follow]);
+  const existing=new Map();
+  if(keepTracking)for(const c of clips){
+    if(c.follow&&trackReports.has(c))existing.set(fingerprint(c),trackReports.get(c));
+  }
+  const previous=clips;
+  clips=result.clips;
+  review.replace(result.review,keepTracking?previous:null);
+  if(existing.size)restoreReports(clips.map(c=>c.follow&&existing.get(fingerprint(c))));
+}
+const previewToken=()=>segment?.video||movie;
+const clipStart=()=>segment ? startAt(segment.index) : 0;
+const clipEnd=()=>segment ? startAt(segment.index+1)-.001 : total();
+const videoOffset=clipStart;
 const storageKey = 'avata360.editor';
 function toast(message, ms=3300) {
   clearTimeout(toastTimer);
@@ -89,8 +122,18 @@ function setBusy(value, text='') {
   for (const el of $$('main,#timeline,header')) el.inert=value;
   updateControls();
 }
+const preferences=()=>({selection:$('selection').value,quality_filter:$('qualityFilter').value,
+  preset:$('preset').value,match_peaks:$('matchPeaks').checked,curve:curveEditor.value()});
+function setPreferences(settings={}){
+  curveEditor.set(settings.curve);
+  $('selection').value=settings.selection??'balanced';
+  $('qualityFilter').value=settings.quality_filter??'balanced';
+  $('preset').value=settings.preset??'auto';
+  $('matchPeaks').checked=settings.match_peaks??true;
+}
 function snapshot() {
-  return structuredClone({clips, aspect, movie, pos, index, style, dirty, name, projectId,
+  return structuredClone({clips, reports:reportRows(), review:review.serialize(), preferences:preferences(),
+    aspect, movie, pos, index, style, dirty, name, projectId,
     target:$('target').value, shot:$('shot').value, power:$('intensity').value,
     roll:$('autoRoll').checked, transition:$('transition').value, chosen:[...chosen]});
 }
@@ -99,7 +142,10 @@ function persist(extra={}) {
   try { sessionStorage.setItem(storageKey,JSON.stringify({...snapshot(), ...extra})); } catch {}
 }
 function restore(s) {
+  segment=null;
   ({clips, aspect, movie, pos, index, style, dirty, name, projectId} = s);
+  restoreReports(s.reports);
+  review.restore(s.review);setPreferences(s.preferences);
   chosen=new Set(s.chosen.filter(id=>asset(id) && !asset(id).error));
   $('target').value=s.target; $('shot').value=s.shot; $('intensity').value=s.power;
   $('autoRoll').checked=s.roll; $('transition').value=s.transition;
@@ -110,7 +156,7 @@ function remember() {
 }
 function change(fn, seekTo) {
   if(busy) return;
-  remember(); video.pause(); fn(); dirty=true; movie=null;
+  remember(); video.pause(); segment=null; fn(); dirty=true; movie=null;
   index=Math.max(0,Math.min(index,clips.length-1));
   pos=seekTo===undefined ? startAt(index) : Math.min(seekTo,total());
   draw();
@@ -120,8 +166,13 @@ function step(from,to) {
   to.push(snapshot()); restore(from.pop());
 }
 function updateControls() {
+  review.update();
   const has=!!active(), sel=chosen.size;
-  for(const key of ['save','export','camera','preview','next','prev','play','edit','remove','trim']) $(key).disabled=!ready(has);
+  for(const key of ['save','export','camera','preview','next','prev','play','edit','remove','trim','track','playClip']) $(key).disabled=!ready(has);
+  $('reframe').disabled=!ready(has&&!active().follow);
+  $('reframe').title=active()?.follow?'请先在片段调整中解除跟踪':'拖动取景，滚轮缩放';
+  $('playClip').setAttribute('aria-pressed',!!segment);
+  $('playClip').querySelector('span').textContent=segment?'退出单段':'单段预览';
   $('undo').disabled=!ready(undo.length); $('redo').disabled=!ready(redo.length);
   $('left').disabled=!ready(index>0); $('right').disabled=!ready(index<clips.length-1);
   $('suggest').disabled=$('addSelected').disabled=!ready(sel);
@@ -130,15 +181,37 @@ function updateControls() {
   $('projectName').textContent=name+(dirty?' *':'');
   $('summary').textContent=`${clips.length} 个片段  ·  ${+total().toFixed(2)} 秒`;
   $('format').textContent=aspect;
-  $('preview').querySelector('span').textContent=movie?'渲染预览':'生成预览';
+  $('preview').querySelector('span').textContent='整片预览';
 }
 function progress(text) { $('task').querySelector('span').textContent=text }
+function trackSummary(report){
+  const lost=report.lost.map(([a,b])=>`${+a.toFixed(2)}–${+b.toFixed(2)} 秒`).join('、');
+  return [`覆盖 ${Math.round(100*report.found_share)}%`,`${report.samples} 个采样点`,
+    lost?'丢失区间 '+lost:'',...report.notes].filter(Boolean).join(' · ');
+}
+function reviewTracking(result) {
+  const {clip,found_share,lost,notes,samples,verified}=result;
+  const report={found_share,lost,notes,samples,verified};
+  const apply=()=>{
+    remember();segment=null;movie=null;dirty=true;
+    review.transfer(clips[index],clip);
+    clips[index]=clip;trackReports.set(clip,report);
+    draw();tab('single');
+    toast(`已跟踪片段 ${pad(index+1)} · 有效覆盖 ${Math.round(found_share*100)}%${lost.length?'，请复核丢失区间':''}`,4500);
+  };
+  if(result.status==='locked')return apply();
+  modal('跟踪结果需要复核',`<p>${esc(trackSummary(report))}</p>
+    <p class="muted">可先应用并查看单段预览。解除跟踪可以恢复原关键帧。</p>
+    <button id="keepOriginal">保留原镜头</button><button class="primary" id="useTrack">应用跟踪</button>`);
+  $('keepOriginal').onclick=()=>dialog.close();
+  $('useTrack').onclick=()=>{dialog.close();apply()};
+}
 async function execute(action,data, play=false, resumeId=null) {
   if (busy) return;
   video.pause(); dialog.close(); setBusy(true,'准备中…');
   try {
     const id=resumeId || (await request(action,data)).id;
-    persist({pending:{id,action}});
+    persist({pending:{id,action,curve:data?.curve}});
     let job;
     do {
       await delay(350); job=await request('jobs/'+id); progress(job.message);
@@ -146,13 +219,26 @@ async function execute(action,data, play=false, resumeId=null) {
     if(job.status !== 'done') throw Error(job.message);
     const result=job.result;
     if(action==='suggest'||action==='camera') {
-      remember(); clips=result.clips; movie=null; dirty=true;
+      if(!result.clips.length)return review.show(result.review);
+      remember();
+      if(data?.curve!==undefined)curveEditor.set(data.curve);
+      replaceShots(result,action==='camera'); movie=null; dirty=true;segment=null;
       if(action==='suggest'){index=0;pos=0}
       draw();
       const rolls=clips.filter(c=>c.transition==='roll').length;
-      toast(`已更新 ${clips.length} 个片段 · ${+total().toFixed(2)} 秒${rolls?' · '+rolls+' 次翻滚':''}，点击播放生成预览`,4200);
+      const {shots,checked,filtered,target_seconds}=result.review;
+      const peaks=shots.filter(r=>r?.peak!=null).length;
+      toast([`已更新 ${clips.length} 段 · ${+total().toFixed(2)} 秒`,peaks&&`${peaks} 个峰值`,
+        rolls&&`${rolls} 次翻滚`,checked&&`抽检 ${checked} 段，过滤 ${filtered.length} 段`,
+        total()+.05<target_seconds&&'未满目标时长'].filter(Boolean).join(' · '),4200);
+    } else if(action==='track') {
+      reviewTracking(result);
+    } else if(action==='preview_clip'){
+      segment={index:result.index,video:result.video}; pos=clipStart();autoplay=true;draw();
+      toast(`片段 ${pad(index+1)} · ${result.cache_hits?'已复用预览':'已渲染'} · ${result.size}`);
     } else if(action==='render') {
-      movie=result.video; autoplay=play; draw(); toast(`预览已生成 · ${result.size} · ${result.frames} 帧`);
+      segment=null;movie=result.video; autoplay=play; draw();
+      toast(`整片预览 · 渲染 ${result.rendered_clips} 段，复用 ${result.cache_hits} 段 · ${result.size}`);
     } else if(action==='save') {
       projectId=result.id; name=result.name; dirty=false;
       projects.unshift({...result,count:result.clips.length,preview:!!result.video});
@@ -166,6 +252,13 @@ async function execute(action,data, play=false, resumeId=null) {
 function render(play=false) {
   if (active()) execute('render',{...cut(),long_side:longSide,use_proxy:proxy},play);
 }
+$('playClip').onclick=()=>{
+  video.pause();
+  if(segment){segment=null;draw();return}
+  // Each encoded shot rounds its duration to a frame. Seeking into the
+  // full MP4 by source time can show a few frames of a neighbouring shot.
+  execute('preview_clip',{...cut(),index,long_side:longSide,use_proxy:proxy});
+};
 function rangePaint(input) {
   input.style.setProperty('--value', (input.value-input.min)/(input.max-input.min)*100+'%');
 }
@@ -174,6 +267,8 @@ function paintChoices() {
   $$('#styles button').forEach(b=>b.classList.toggle('on',b.dataset.value===style));
   $('power').textContent=$('intensity').value+'%'; rangePaint($('intensity'));
   $('rollLine').hidden=style!=='freestyle';
+  $('presetLine').hidden=style!=='freestyle';
+  $('curveEdit').hidden=style!=='freestyle';
   $('autoRoll').disabled=+$('intensity').value<50;
   $('intensity').disabled=style==='steady';
   $('powerLabel').style.opacity=style==='steady'?.48:1;
@@ -199,9 +294,10 @@ function populateKeys() {
   $('keyTitle').textContent='片段 '+pad(index+1);
   $('keySelect').innerHTML=keys.map((k,i)=>`<option value="${i}">${pad(i+1)} · ${+k.t.toFixed(3)} 秒</option>`).join('')||'<option>无关键帧</option>';
   $('keySelect').disabled=!selected; $('deleteKey').disabled=!selected;
+  $('keyLockLine').hidden=!selected; $('keyLock').checked=!!selected?.locked;
   $('addKey').disabled=!!c.follow;
   $('keyHelp').textContent=c.follow?'当前片段正在跟踪主体，手动运镜不可用。':
-    selected?'选择时间线上的菱形即可调整对应镜头。拖动滑块后，预览会自动更新。':'在时间尺上定位，然后在播放头添加关键帧。';
+    selected?'金色菱形表示受保护的关键帧。「仅更新运镜」会保留这些帧，重新生成粗剪会替换时间线。':'在时间尺上定位，然后在播放头添加关键帧。';
   $('angles').hidden=!selected;
   $$('.point.marked').forEach(el=>el.classList.remove('marked'));
   if(!selected)return;
@@ -217,7 +313,7 @@ function populateKeys() {
     el.oninput();
     el.onchange=()=>{
       const at=startAt(index)+Math.max(0,Math.min(selected.t,lengthOf(c)-.001));
-      change(()=>selected[el.dataset.angle]=+el.value,at);
+      change(()=>{selected[el.dataset.angle]=+el.value;selected.locked=true},at);
     };
   }
 }
@@ -229,6 +325,10 @@ function goKey(i,j) {
   tab('keys');
 }
 $('keySelect').onchange=()=>goKey(index,+$('keySelect').value);
+$('keyLock').onchange=()=>{
+  const key=active().keyframes[keyIndex],value=$('keyLock').checked;
+  remember();key.locked=value;dirty=true;drawTimeline();persist();
+};
 $('deleteKey').onclick=()=>change(()=>active().keyframes.splice(keyIndex,1),pos);
 $('addKey').onclick=async()=>{
   video.pause();
@@ -236,7 +336,7 @@ $('addKey').onclick=async()=>{
   if(c.keyframes?.some(k=>Math.abs(k.t-time)<.01))return toast('此处已有关键帧，请先移动播放头');
   setBusy(true,'正在计算当前镜头角度');
   try {
-    const key=await request('key',{clip:c,time});
+    const key=await request('key',{clip:c,time,aspect});
     setBusy(false);
     change(()=>{c.keyframes=[...(c.keyframes||[]),key].sort((a,b)=>a.t-b.t)},pos);
   } catch(err){problem(err)} finally{setBusy(false)}
@@ -245,19 +345,42 @@ function populateClip() {
   const c=active();
   if(!c) return tab('automatic');
   const source=asset(c.file);
+  review.shot();
   $('clipName').textContent=source.name;
   $('clipMeta').textContent=`片段 ${pad(index+1)} · 原片 ${seconds(source.duration)} · ${c.keyframes?.length||0} 个关键帧`;
   $('in').value=+c.in.toFixed(5); $('out').value=+c.out.toFixed(5);
   $('join').value=c.transition||'cut'; $('join').disabled=index===clips.length-1;
   $('stabilize').checked=c.stabilize!==false; $('horizon').checked=c.horizon_correct!==false;
   $('lut').value=c.dlogm_lut==null?'auto':c.dlogm_lut?'yes':'no';
+  $('trackingState').hidden=!c.follow;
+  if(c.follow){
+    const report=trackReports.get(c), method={center:'居中跟随',flyby:'掠过回望',reveal:'逐渐揭示',orbit:'环绕构图'}[c.follow.style];
+    $('trackInfo').textContent=[method,report&&trackSummary(report),'解除跟踪后可修改时长或手动取景。'].filter(Boolean).join(' · ');
+  }
+  $('in').disabled=$('out').disabled=!!c.follow;
 }
+$('releaseTrack').onclick=()=>{
+  const c=active();
+  if(!c.follow)return;
+  change(()=>{c.follow=null;c.keyframes=c.tracking_backup||[];c.tracking_backup=null},pos);
+  toast('已解除跟踪，恢复原关键帧');
+};
 $('trim').onclick=()=>{
-  const c=active(), a=$('in').valueAsNumber,b=$('out').valueAsNumber,end=asset(c.file).duration;
+  const c=active(), end=asset(c.file).duration;
+  const read=field=>{
+    const value=$(field).valueAsNumber;
+    return c.follow||value===+c[field].toFixed(5)?c[field]:value;
+  };
+  const a=read('in'), b=read('out');
   if(!Number.isFinite(a+b)||a<0 || b>end+.005 || b-a<.1) return toast(`入点和出点应在 0 到 ${end.toFixed(2)} 秒内，至少保留 0.1 秒`);
   change(()=>{
-    const scale=(b-a)/lengthOf(c);
-    if(c.keyframes) c.keyframes.forEach(k=>k.t*=scale);
+    if(a!==c.in || b!==c.out){
+      review.invalidate(c);
+      const scale=(b-a)/lengthOf(c);
+      for(const keys of [c.keyframes,c.tracking_backup])keys?.forEach(k=>k.t*=scale);
+      c.auto_split=null;
+    }
+    if(c.transition!==$('join').value){c.auto_roll=null;c.transition_seconds=null}
     c.in=a; c.out=b;
     c.transition=$('join').value; c.horizon_correct=$('horizon').checked; c.stabilize=$('stabilize').checked;
     c.dlogm_lut=$('lut').value==='auto'?null:$('lut').value==='yes';
@@ -265,13 +388,15 @@ $('trim').onclick=()=>{
 };
 $$('nav button').forEach(b=>b.onclick=()=>tab(b.dataset.tab));
 $$('#ratios button').forEach(b=>b.onclick=()=>{if(b.dataset.value!==aspect) change(()=>aspect=b.dataset.value,pos)});
-$$('#styles button').forEach(b=>b.onclick=()=>{style=b.dataset.value;paintChoices()});
+$$('#styles button').forEach(b=>b.onclick=()=>{style=b.dataset.value;paintChoices();persist()});
+$('automatic').addEventListener('change',()=>persist());
 $('intensity').oninput=paintChoices;
-const motion=()=>({aspect,camera_style:style,intensity:+$('intensity').value/100,auto_roll:$('autoRoll').checked});
+const motion=()=>({aspect,camera_style:style,intensity:+$('intensity').value/100,auto_roll:$('autoRoll').checked,
+  preset:$('preset').value,match_peaks:$('matchPeaks').checked,curve:curveEditor.value()});
 $('suggest').onclick=()=>{
   if(!$('target').reportValidity() || !$('shot').reportValidity() || !$('shot').value || !$('target').value) return toast('请设置目标时长和单段时长');
   if(chosen.size>32) return toast('每次粗剪最多选取 32 个素材');
-  execute('suggest',{...motion(),files:files.filter(f=>chosen.has(f.id)).map(f=>f.id),target_seconds:+$('target').value,
+  execute('suggest',{...motion(),...preferences(),files:files.filter(f=>chosen.has(f.id)).map(f=>f.id),target_seconds:+$('target').value,
     shot_seconds:+$('shot').value,transition:$('transition').value});
 };
 $('camera').onclick=()=>execute('camera',{...motion(),clips});
@@ -397,14 +522,17 @@ function drawTimeline() {
     const effect=i<clips.length-1 && ({roll:'翻滚',planet:'小行星',whip:'甩镜'})[c.transition];
     frames.push(`<div class="clip" draggable="true" data-index="${i}" style="width:${share*100}%" title="${title} · 双击调整，拖动排序">
       <div class="caption"><span>${pad(i+1)}  &nbsp;${esc(shortName(f.name))}</span>${effect?'<em>'+effect+'</em>':''}<small>${+d.toFixed(1)}s</small></div>
-      <div class="frames" style="background-image:url('${fallback}')">${cells}</div></div>`);
+      <div class="frames" style="background-image:url('${fallback}')">${cells}</div>${review.marker(i,c)}</div>`);
     // Plot the actual pitch track, in degrees. Diamonds correspond to authored keys.
     const keys=(c.keyframes||[]).filter(k=>k.t>=0 && k.t<=d+.001).sort((a,b)=>a.t-b.t);
-    const pts=keys.map(k=>[3+94*k.t/d,50-36*Math.tanh(((k.pitch||0)+12)/9)]);
-    const line=pts.length?[[0,pts[0][1]],...pts,[100,pts.at(-1)[1]]]:[[0,50],[100,50]];
+    if(c.follow) {
+      curves.push(`<div class="curve follow" data-index="${i}" style="width:${share*100}%" title="主体跟踪 · 双击查看">${icon('target')}主体跟踪</div>`);
+      return;
+    }
+    const {pts,line}=pitchTrack(keys,d,c.smooth);
     curves.push(`<div class="curve" data-index="${i}" style="width:${share*100}%" title="俯仰角 · ${keys.length} 个关键帧${effect?' · '+effect:''}">
       <svg viewBox="0 0 100 100" preserveAspectRatio="none"><polyline points="${line.map(p=>p.join(',')).join(' ')}" stroke="currentColor" vector-effect="non-scaling-stroke" stroke-width="1.3" fill="none"/></svg>
-      ${pts.map(([x,y],j)=>`<span class="point" data-key="${c.keyframes.indexOf(keys[j])}" style="left:${x}%;top:${y}%" title="${+keys[j].t.toFixed(2)}s · 俯仰 ${+(keys[j].pitch||0).toFixed(1)}°"></span>`).join('')}</div>`);
+      ${pts.map(([x,y],j)=>`<span class="point${keys[j].locked?' locked':''}" data-key="${c.keyframes.indexOf(keys[j])}" style="left:${x}%;top:${y}%" title="${keys[j].locked?'已保护 · ':''}${+keys[j].t.toFixed(2)}s · 俯仰 ${+(keys[j].pitch||0).toFixed(1)}°"></span>`).join('')}</div>`);
   });
   $('clips').innerHTML=frames.join(''); $('motion').innerHTML=curves.join('');
   $('needle').hidden=!duration; rangePaint($('zoom')); sync(true);
@@ -431,7 +559,7 @@ function sync(force=false) {
 function showStill() {
   clearTimeout(frameTimer);
   const seq=++pictureSeq;
-  if(movie || !active()) return;
+  if(previewToken() || !active()) return;
   $('loader').hidden=false;
   frameTimer=setTimeout(async()=>{
     try {
@@ -445,48 +573,67 @@ function showStill() {
   },110);
 }
 function seek(t) {
+  if(segment && (t<clipStart()||t>clipEnd()+.0001)){
+    segment=null;pos=t;sync();draw();return;
+  }
   pos=Math.max(0,Math.min(t,total())); sync();
-  if(movie && video.readyState)video.currentTime=pos;
+  if(!scrubbing&&!$('keys').hidden)populateKeys();
+  if(previewToken() && video.readyState)video.currentTime=pos-videoOffset();
   else showStill();
 }
 function draw() {
   video.pause(); clearTimeout(frameTimer); pictureSeq++;
+  sync(true);
+  const srcToken=previewToken();
+  video.loop=!segment && $('loop').getAttribute('aria-pressed')==='true';
   $('still').hidden=$('loader').hidden=true;
-  $('blank').hidden=!!clips.length; $('stale').hidden=!!movie || !clips.length;
-  video.hidden=!movie;
-  if(movie) {
-    const src='/api/video/'+movie;
+  $('blank').hidden=!!clips.length; $('stale').hidden=!!srcToken || !clips.length;
+  video.hidden=!srcToken;
+  if(srcToken) {
+    const src='/api/video/'+srcToken;
     if(video.getAttribute('src')!==src) { $('loader').hidden=false; video.src=src; video.load() }
-    else if(video.readyState) video.currentTime=pos;
+    else if(video.readyState) {video.currentTime=pos-videoOffset();if(autoplay){autoplay=false;video.play().catch(()=>{})}}
   } else {
     if(video.hasAttribute('src')) {video.removeAttribute('src');video.load()}
     if(clips.length)showStill();
   }
   checks();paintChoices();drawTimeline();persist();
 }
-video.onloadedmetadata=()=>{ if(movie) video.currentTime=Math.max(0,Math.min(pos,video.duration-.01)) };
-video.onloadeddata=()=>{if(movie){$('loader').hidden=true;if(autoplay){autoplay=false;video.play().catch(()=>{})}}};
+video.onloadedmetadata=()=>{if(previewToken())video.currentTime=Math.max(0,Math.min(pos-videoOffset(),video.duration-.01))};
+video.onloadeddata=()=>{if(previewToken()&&!viewEditor.open){$('loader').hidden=true;if(autoplay){autoplay=false;video.play().catch(()=>{})}}};
 video.onerror=()=>{
-  if(movie && video.hasAttribute('src')){movie=null;autoplay=false;draw();toast('此预览不可播放，请重新渲染')}
+  if(previewToken() && video.hasAttribute('src')){movie=null;segment=null;autoplay=false;draw();toast('此预览不可播放，请重新渲染')}
 };
-function tick() {
-  if(video.paused||!movie)return;
-  pos=video.currentTime;sync();requestAnimationFrame(tick);
+function finishPlayback() {
+  if(segment && $('loop').getAttribute('aria-pressed')==='true'){
+    seek(clipStart());video.play().catch(()=>{});return;
+  }
+  video.pause();pos=clipEnd();
+  sync();
 }
-video.onplay=()=>{$('play').innerHTML=icon('pause');tick()};
-video.onpause=()=>{$('play').innerHTML=icon('play')};
-video.onended=()=>{pos=total();sync()};
+function tick() {
+  if(video.paused||!previewToken())return;
+  pos=video.currentTime+videoOffset();
+  if(segment && pos>=clipEnd())return finishPlayback();
+  sync();requestAnimationFrame(tick);
+}
+video.onplay=()=>{video.classList.add('playing');$('play').innerHTML=icon('pause');tick()};
+video.onpause=()=>{video.classList.remove('playing');$('play').innerHTML=icon('play');if(!$('keys').hidden)populateKeys()};
+video.onended=finishPlayback;
 function togglePlay() {
-  if(!active()||busy)return;
-  if(!movie)return render(true);
+  if(!active()||busy||viewEditor.open)return;
+  if(!previewToken())return render(true);
   if(!video.paused)return video.pause();
-  if(pos>=total()-.025)seek(0);
+  if(pos>=clipEnd()-.025)seek(clipStart());
   video.play().catch(err=>toast(err.message));
 }
-$('play').onclick=$('screen').onclick=togglePlay;
+$('play').onclick=togglePlay;
 $('prev').onclick=()=>seek(startAt(Math.max(0,index-1)));
 $('next').onclick=()=>seek(index+1<clips.length?startAt(index+1):total());
-$('loop').onclick=()=>{$('loop').setAttribute('aria-pressed',video.loop=!video.loop)};
+$('loop').onclick=()=>{
+  const enabled=$('loop').getAttribute('aria-pressed')!=='true';
+  $('loop').setAttribute('aria-pressed',enabled);video.loop=enabled&&!segment;
+};
 $('fullscreen').onclick=()=>document.fullscreenElement?document.exitFullscreen():$('monitor').requestFullscreen();
 function scrub(e) {
   const rect=$('lane').getBoundingClientRect();
@@ -494,12 +641,14 @@ function scrub(e) {
 }
 $('ruler').onpointerdown=e=>{video.pause();scrubbing=true;$('ruler').setPointerCapture(e.pointerId);scrub(e)};
 $('ruler').onpointermove=e=>{if(scrubbing)scrub(e)};
-$('ruler').onlostpointercapture=()=>scrubbing=false;
+$('ruler').onlostpointercapture=()=>{scrubbing=false;if(!$('keys').hidden)populateKeys()};
 for (const el of [$('clips'),$('motion')]) {
   el.onclick=e=>{
+    const peak=e.target.closest('[data-peak]');
+    if(peak)return review.go(+peak.dataset.peak);
     const diamond=e.target.closest('[data-key]');
     if(diamond)return goKey(+diamond.closest('.curve').dataset.index,+diamond.dataset.key);
-    if(active()){video.pause();scrub(e);if(!$('keys').hidden)populateKeys()}
+    if(active()){video.pause();scrub(e)}
   };
   el.ondblclick=()=>tab('single');
 }
@@ -532,9 +681,9 @@ function showSave() {
   $('saveName').select();
   $('confirmSave').onclick=()=>{
     const title=$('saveName').value.trim();
-    const settings={camera_style:style,intensity:+$('intensity').value/100,auto_roll:$('autoRoll').checked,
+    const settings={...preferences(),camera_style:style,intensity:+$('intensity').value/100,auto_roll:$('autoRoll').checked,
       target_seconds:Math.max(1,Math.min(180,+$('target').value||30)),shot_seconds:Math.max(2,Math.min(20,+$('shot').value||5)),transition:$('transition').value};
-    if(title)execute('save',{...cut(),name:title,video:movie,settings});
+    if(title)execute('save',{...cut(),name:title,video:movie,settings,reports:reportRows(),review:review.serialize()});
     else $('saveName').focus();
   };
   $('saveName').onkeydown=e=>{if(e.key==='Enter') $('confirmSave').click()};
@@ -549,7 +698,8 @@ $('quality').onclick=()=>{
 };
 function showExportResult() {
   const r=lastExport;
-  modal('DJI Studio 导出完成',`<p>工程 ${r.project_id} · ${esc(r.size)} · ${esc(r.fps)} fps · ${r.duration} 秒</p><p>${esc(r.path)}</p>
+  modal('DJI Studio 导出完成',`<p>工程 ${r.project_id}${r.project_name?' · '+esc(r.project_name):''}</p>
+    <p>${esc(r.size)} · ${esc(r.fps)} fps · ${r.duration} 秒</p><p>${esc(r.path)}</p>
     ${r.video?`<a class="btn primary" href="/api/video/${r.video}?download">${icon('download')}下载成片</a>`:''}`);
 }
 $('export').onclick=async()=>{
@@ -597,16 +747,23 @@ async function openProject(key) {
   try {
     const data=key?await request('projects/'+key):{clips:[],aspect:'16:9',duration:30,name:'未命名剪辑',video:null};
     if(loaded) remember();
-    clips=data.clips;aspect=data.aspect;movie=data.video;
+    clips=data.clips;aspect=data.aspect;movie=data.video;segment=null;
+    restoreReports(data.reports);
+    review.restore(data.review);
     projectId=key;name=displayName(data.name);dirty=false;index=0;
     pos=data.name==='all-flights-cut-070'&&total()>=18 ? 17.5 : 0;
     const settings=data.settings||{};
     style=settings.camera_style||(/freestyle|one-take-roll|花飞/.test(data.name)?'freestyle':'steady');
+    // Older freestyle cuts used classic timing. Keep their label true to the saved edit.
+    const firstMove=clips.find(c=>!c.follow && c.keyframes?.length);
+    setPreferences(style==='freestyle' && firstMove && settings.curve===undefined
+      ? {...settings,curve:firstMove.motion_curve??null} : settings);
     $('target').value=settings.target_seconds??Math.min(180,Math.max(1,Math.round(data.duration)));
     $('shot').value=settings.shot_seconds??(clips.length?Math.min(20,Math.max(2,Math.round(data.duration/clips.length*2)/2)):5);
     $('intensity').value=Math.round(100*(settings.intensity??(style==='freestyle'?.85:.80)));
     $('transition').value=settings.transition||'auto'; $('autoRoll').checked=settings.auto_roll??true;
-    chosen=new Set(clips.map(c=>c.file)); $('search').value='';$('zoom').value=100;
+    const sources=data.review?.sources?.filter(id=>asset(id)&&!asset(id).error);
+    chosen=new Set(sources?.length?sources:clips.map(c=>c.file)); $('search').value='';$('zoom').value=100;
     onlySelected=!!(loaded && chosen.size); $('bin').scrollTop=0;
     tab('automatic'); drawLibrary(); draw();
   } catch(err) {problem(err)} finally {setBusy(false)}
@@ -619,6 +776,11 @@ $('project').onclick=()=>{
   $$('[data-project]').forEach(el=>el.onclick=()=>openProject(el.dataset.project));
 };
 document.addEventListener('keydown',e=>{
+  if(viewEditor.open && !dialog.open){
+    if(e.key==='Escape')viewEditor.cancel();
+    if(e.key==='Enter'&&e.target.tagName!=='BUTTON')$('applyView').click();
+    return;
+  }
   if(dialog.open||busy||e.target.matches('input,select,textarea'))return;
   const ctrl=e.ctrlKey||e.metaKey;
   if(ctrl&&e.code==='KeyZ') (e.shiftKey?$('redo'):$('undo')).click();
@@ -638,16 +800,32 @@ async function start() {
     setBusy(false);
     let previous;
     try {previous=JSON.parse(sessionStorage.getItem(storageKey))} catch {}
-    if(previous && previous.clips.every(c=>asset(c.file)&&!asset(c.file).error)){
+    // A local project link must never displace an unsaved cut or detach a running job.
+    const url=new URL(location.href), requested=url.searchParams.get('project');
+    const linked=requested&&projects.find(p=>p.id===requested);
+    const canRestore=previous&&previous.clips.every(c=>asset(c.file)&&!asset(c.file).error);
+    if(requested){
+      url.searchParams.delete('project');
+      history.replaceState(null,'',url);
+    }
+    if(linked&&!(canRestore&&(previous.dirty||previous.pending))){
+      await openProject(linked.id);
+      if(active()?.follow)tab('single');
+    } else if(canRestore){
       restore(previous);
+      if(linked&&linked.id!==previous.projectId)toast('已保留当前编辑，可从顶栏切换到链接中的方案');
     } else {
       const initial=projects.find(p=>p.name==='all-flights-cut-070')||projects.find(p=>p.preview)||projects[0];
       await openProject(initial?.id);
     }
     loaded=true;
-    if(previous?.pending&&data.last.id===previous.pending.id) await execute(previous.pending.action,null,false,previous.pending.id);
+    if(requested&&!linked)toast('找不到链接中的方案，请从顶栏选择本地方案');
+    if(canRestore&&previous.pending&&data.last.id===previous.pending.id) await execute(previous.pending.action,previous.pending,false,previous.pending.id);
     else if(data.last.status==='running') toast('另一个窗口正在执行任务，请在原窗口查看进度');
     if(data.last.action==='studio'&&data.last.status==='done') lastExport=data.last.result;
   } catch(err) {setBusy(false);problem(err);$('bin').textContent='读取失败，请刷新'}
 }
+const review=createReview();
+const curveEditor=createCurveEditor();
+const viewEditor=createViewEditor();
 start();

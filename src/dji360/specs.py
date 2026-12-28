@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import follow, media, projection as P, shots
+from .curves import MotionCurve
 from .draft import unwrap_yaw
 
 
@@ -33,6 +34,7 @@ class Keyframe(View):
     ease: int = Field(3, ge=0, le=20, description="motion to the next keyframe: 0 none (jump), 1 constant speed, "
                                                   "2 slightly eased, 3 smooth start and stop, 4 speeding up; "
                                                   "higher codes are DJI's and previewed as constant speed")
+    locked: bool = Field(False, description="keep this keyframe when regenerating camera moves")
 
 
 class Sighting(_Strict):
@@ -64,6 +66,12 @@ class Follow(_Strict):
     pitch_offset: float = Field(0, ge=-90, le=90, description="look this far above the subject; it moves down in frame")
 
 
+class AutoRoll(_Strict):
+    """An automatic transition can be undone while its authored duration is unchanged."""
+    seconds: float = Field(gt=0.1, le=3)
+    previous_seconds: float | None = Field(None, gt=0.1, le=3)
+
+
 class Clip(_Strict):
     file: str = Field(description="path of the .OSV")
     in_: float = Field(alias="in", ge=0, description="seconds into the file")
@@ -71,13 +79,23 @@ class Clip(_Strict):
     keyframes: list[Keyframe] = []
     smooth: bool = Field(False, description="glide through the middle keyframes instead of stopping at each one")
     follow: Follow | None = Field(None, description="keep a fixed subject in frame; instead of keyframes")
+    tracking_backup: list[Keyframe] | None = Field(None, description="keys to restore when cancelling tracking")
     stabilize: bool = True
     horizon_correct: bool = True
     dlogm_lut: bool | None = Field(None, description="D-Log M LUT; null = automatic")
     transition: Literal["cut", "whip", "planet", "roll"] = Field(
         "cut", description="how this clip hands over to the next one: whip = fast spin across the cut, planet = "
-                           "dive into a tiny planet and out, roll = roll through 90 degrees")
+                           "dive into a tiny planet and out, roll = a full rotation across the cut")
     transition_seconds: float | None = Field(None, gt=0.1, le=3, description="length on each side of the cut")
+    motion_curve: MotionCurve | None = Field(None, description="baked freestyle timing and outgoing roll curve")
+    auto_roll: AutoRoll | None = Field(None, description="from auto_camera; clear when editing this transition")
+    auto_split: str | None = Field(None, pattern="^[0-9a-f]{32}$",
+                                   description="opaque identifier of a reversible split made by auto_camera")
+
+    @property
+    def has_auto_roll(self) -> bool:
+        return (self.transition == "roll" and self.auto_roll is not None
+                and self.transition_seconds == self.auto_roll.seconds)
 
     @model_validator(mode="after")
     def _check(self):
@@ -86,12 +104,13 @@ class Clip(_Strict):
             raise ValueError("out must be later than in")
         if self.follow and self.keyframes:
             raise ValueError("give either keyframes or follow, not both")
-        ts = [k.t for k in self.keyframes]
-        if len(set(ts)) != len(ts):
-            raise ValueError("two keyframes have the same t")
-        if ts and max(ts) > length + 0.05:
-            raise ValueError(f"keyframe t={max(ts):g} is after the end of the clip ({length:g} s long); "
-                             "t counts from the clip's in point")
+        for keys in (self.keyframes, self.tracking_backup or []):
+            ts = [k.t for k in keys]
+            if len(set(ts)) != len(ts):
+                raise ValueError("two keyframes have the same t")
+            if ts and max(ts) > length + 0.05:
+                raise ValueError(f"keyframe t={max(ts):g} is after the end of the clip ({length:g} s long); "
+                                 "t counts from the clip's in point")
         return self
 
     @property
@@ -115,6 +134,10 @@ class Clip(_Strict):
             return shot.keyframes, shot.report
         dicts = unwrap_yaw([k.model_dump() for k in self.keyframes])
         ks = [P.Keyframe(d["t"], P.View(d["yaw"], d["pitch"], d["roll"], d["fov"], d["distortion"]), d["ease"]) for d in dicts]
+        if self.motion_curve and self.smooth:
+            # The edited knots already contain the time warp. Sample it finely
+            # for Studio's linear interpolation without applying the curve twice.
+            return P.smooth_path(ks, step=1 / 60, tolerance=0.012), None
         return (P.smooth_path(ks) if self.smooth else ks), None
 
     def trimmed(self, index: int, notes: list[str]) -> "Clip":
@@ -154,5 +177,5 @@ def sequence(clips: list[Clip], aspect: str = "16:9") -> tuple[list[PlannedClip]
             continue
         a, b = plan[i], plan[i + 1]
         a.keyframes, b.keyframes = shots.join(a.keyframes, c.length, b.keyframes, b.clip.length, c.transition,
-                                              c.transition_seconds)
+                                              c.transition_seconds, curve=c.motion_curve if not (c.follow or b.clip.follow) else None)
     return plan, notes

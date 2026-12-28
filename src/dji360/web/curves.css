@@ -1,0 +1,98 @@
+/* Freestyle easing control and editor */
+#curveEdit {
+  flex:0 0 30px;width:100%;height:30px;gap:8px;padding:0 9px 0 11px;
+  color:#d9dde2;background:var(--lift);border:1px solid #34383f;border-radius:6px;
+}
+#curveEdit:hover:not(:disabled) {background:var(--hover);border-color:#4c565c}
+#curveEdit b {font-size:12px;font-weight:500;color:var(--accent)}
+#curveEdit .iconic {color:var(--muted);width:14px;height:14px}
+.curveMini {width:28px;height:15px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round}
+#curveEdit .curveMini {color:var(--accent)}
+
+dialog:has(#curveEditor) {width:min(486px,94vw);max-height:94vh;max-height:94dvh}
+#curveEditor {--out:#a9bffd;display:flex;flex-direction:column;gap:13px;min-width:0}
+.curvePresets {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px}
+.curvePresets button {height:35px;padding:0 4px;gap:7px;color:#c6ccd2;border:1px solid #383e45;background:#262a2e;font-size:12px}
+.curvePresets .curveMini {width:24px;height:14px}
+.curvePresets button[aria-pressed=true],.curvePresets button[aria-pressed=true]:hover {
+  background:var(--tint);border-color:#419d85;color:var(--accent);
+}
+.curvePlot {
+  border:1px solid #343a40;border-radius:9px;background:#141719;
+  padding:10px 20px 9px;display:flex;flex-direction:column;gap:12px;
+}
+.curveCaption,.curveAxis,#curveCoords,.curveDemo,.curveActions {display:flex;align-items:center;justify-content:space-between}
+.curveCaption,.curveAxis {font-size:11px;color:#a6afb8;line-height:16px}
+#curveName {color:var(--accent);font-size:12px;font-weight:500}
+.curveAxis span:not(:nth-child(2)) {font:11px var(--mono)}
+#curveGraph {height:clamp(146px,28vh,224px);position:relative;isolation:isolate;box-shadow:0 0 0 1px #394146}
+.curveDrawing {display:block;width:100%;height:100%;overflow:visible;pointer-events:none;color:var(--accent)}
+.curveDrawing path {vector-effect:non-scaling-stroke;stroke-linecap:round}
+.curveGrid {fill:none;stroke:#2a3035}
+.curveDiagonal {fill:none;stroke:#59636e;stroke-dasharray:4 5}
+#curveLine {fill:none;stroke:var(--accent);stroke-width:2.6}
+#curveTangent1,#curveTangent2 {fill:none;stroke:var(--accent);stroke-width:1.6;opacity:.75}
+#curveTangent2 {stroke:var(--out)}
+.classic #curveTangent1,.classic #curveTangent2 {display:none}
+#curveProbe {fill:none;stroke:#dce6f4;stroke-width:1;stroke-dasharray:3 4;opacity:.46}
+.curveCorner,#curveDot,#curveBall,.curveRail i {
+  position:absolute;transform:translate(-50%,-50%);border-radius:50%;width:8px;height:8px;
+  background:var(--accent);pointer-events:none;
+}
+.curveCorner {top:100%;left:0;outline:2px solid #141719}
+.curveCorner.end {top:0;left:100%}
+#curveDot {background:#fff;box-shadow:0 0 0 3px #42e1b445}
+#curveGraph .curveHandle {
+  position:absolute;transform:translate(-50%,-50%);width:32px;height:32px;touch-action:none;
+  border:0;outline:none;padding:0;border-radius:50%;background:transparent;cursor:grab;color:var(--accent);
+}
+#curveGraph #curveHandle2 {color:var(--out)}
+.curveHandle::before {
+  content:"";width:11px;height:11px;border-radius:50%;background:#192125;
+  border:2.5px solid currentColor;box-shadow:0 0 0 4px #151c20aa;
+}
+#curveGraph .curveHandle:hover::before,#curveGraph .curveHandle:focus-visible::before {
+  background:currentColor;box-shadow:0 0 0 3px #131719,0 0 0 4px currentColor;
+}
+#curveGraph .curveHandle:active {cursor:grabbing}
+#curveGraph .curveHandle:active::before {background:currentColor}
+#curveGraph .curveHandle:focus {z-index:1}
+/* Both handles remain reachable when dragged onto the same point. */
+#curveGraph.coincident #curveHandle1 {clip-path:inset(0 50% 0 0)}
+#curveGraph.coincident #curveHandle2 {clip-path:inset(0 0 0 50%)}
+#curveCoords {color:#aeb6c0;font-size:12px;min-height:18px;gap:8px;padding:0 2px}
+#curveCoords span {display:inline-flex;align-items:center;gap:7px}
+#curveCoords span::before {content:"";width:7px;height:7px;border-radius:50%;background:var(--accent)}
+#curveCoords span+span::before {background:var(--out)}
+#curveCoords b,#curvePercent {font:12px var(--mono);color:#e3e9ef;white-space:nowrap}
+.curveDemo {gap:15px;background:#171a1d;border-radius:7px;padding:8px 12px 8px 8px}
+#curvePlay {gap:5px;min-width:68px;font-size:12px;background:#2b3036}
+#curvePlay:hover {background:#383e46}
+#curvePlay .iconic {height:13px;width:13px;color:var(--accent)}
+.curveRail {position:relative;height:2px;flex:1;background:#3c474e}
+.curveRail i {width:4px;height:4px;top:50%;background:#829390}
+#curveBall {top:50%;width:11px;height:11px;box-shadow:0 0 0 4px #5ceac21c,0 0 12px #5ceac242}
+#curvePercent {text-align:right;width:4ch;flex-shrink:0}
+#curveKeys {font-size:12px;color:#abb4be}
+.curveNote {font-size:12px;color:#abb4be;margin-top:-6px}
+.curveActions {justify-content:flex-end;gap:9px}
+.curveActions button {height:37px;min-width:76px}
+@media(max-width:440px) {
+  #body:has(#curveEditor) {padding:14px}
+  .curvePresets button {gap:4px}
+  .curvePresets .curveMini {width:18px}
+  #curveCoords span {gap:4px}
+  #curveCoords b {font-size:11px}
+  .curveDemo {gap:12px}
+}
+@media(max-width:370px) {
+  .curvePresets .curveMini {display:none}
+  #curveCoords span::before {display:none}
+}
+@media(max-height:690px) {
+  #dialog:has(#curveEditor) .heading {height:42px}
+  #body:has(#curveEditor) {padding-block:12px}
+  #curveEditor {gap:9px}
+  #curveGraph {height:clamp(108px,26vh,176px)}
+  .curvePlot {gap:9px;padding-block:7px}
+}

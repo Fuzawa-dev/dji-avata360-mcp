@@ -34,7 +34,7 @@ from .workbench_engine import Engine, _local
 
 WEB = Path(__file__).with_name("web")
 ASPECTS = ("16:9", "9:16", "1:1", "4:3")
-ACTIONS = {"suggest", "camera", "save", "render", "studio"}
+ACTIONS = {"suggest", "camera", "save", "render", "preview_clip", "track", "studio"}
 MAX_BODY = 2 * 1024 * 1024
 
 
@@ -144,18 +144,19 @@ def planned_frame(engine, frames, payload: dict) -> bytes:
     return frames.frame(Path(current.clip.file), current.clip.in_ + t, aspect, view.as_dict())
 
 
-def sample_key(engine, payload: dict) -> dict:
+def sample_key(engine, payload: dict, *, read_only: bool = False) -> dict:
     """Sample the authored motion, before adding any transition at the cut."""
     raw = payload["clip"]
     clip = specs.Clip.model_validate({**raw, "file": str(engine.path_for(raw["file"]))})
     t = float(payload["time"])
-    if clip.follow or not math.isfinite(t) or not 0 <= t <= clip.length + 0.001:
+    aspect = payload.get("aspect", "16:9")
+    if (clip.follow and not read_only) or not math.isfinite(t) or not 0 <= t <= clip.length + 0.001 or aspect not in ASPECTS:
         raise ValueError("请在没有跟踪目标的片段内添加关键帧")
-    keys, _ = clip.path()
+    keys, _ = clip.path(aspect)
     view = projection.view_at(keys, t)
     result = view.as_dict()
     result["yaw"] = round((view.yaw + 180) % 360 - 180, 3)
-    return {"t": round(t, 6), "ease": 3, **result}
+    return {"t": round(t, 6), "ease": 3, "locked": not read_only, **result}
 
 
 def filmstrip(path: Path, cache: Path, duration: float) -> Path:
@@ -209,12 +210,13 @@ def create_app(root: Path, port: int, engine=None, frames=None) -> Starlette:
 
     def assets(request):
         filename = request.path_params.get("filename", "index.html")
-        if filename not in ("index.html", "app.css", "app.js", "mark.svg"):
+        if filename not in ("index.html", "app.css", "app.js", "viewer.js", "framing.js", "review.js",
+                            "curves.js", "curves.css", "mark.svg"):
             return Response(status_code=404)
         return FileResponse(WEB / filename, headers={"Cache-Control": "no-cache"})
 
     def ping(request):
-        return JSONResponse({"app": "dji360-workbench", "root": str(root)})
+        return JSONResponse({"app": "dji360-workbench", "root": str(root), "api": 4})
 
     def library(request):
         files = engine.library()
@@ -234,6 +236,12 @@ def create_app(root: Path, port: int, engine=None, frames=None) -> Starlette:
     def project(request):
         return JSONResponse(engine.load(request.path_params["key"]))
 
+    def execute(action, data, progress):
+        if action == "track":
+            from .workbench_tracking import track_point
+            return track_point(engine, data, progress)
+        return engine.run(action, data, progress)
+
     async def post(request):
         action = request.path_params["action"]
         if action == "import":
@@ -242,9 +250,12 @@ def create_app(root: Path, port: int, engine=None, frames=None) -> Starlette:
         data = await body(request)
         if action == "frame":
             return Response(await run_in_threadpool(planned_frame, engine, frames, data), media_type="image/jpeg")
-        if action == "key":
-            return JSONResponse(await run_in_threadpool(sample_key, engine, data))
-        key = jobs.submit(engine.run, action, data)
+        if action in {"key", "view"}:
+            return JSONResponse(await run_in_threadpool(sample_key, engine, data, read_only=action == "view"))
+        if action == "panorama":
+            from .workbench_tracking import panorama
+            return Response(await run_in_threadpool(panorama, engine, data), media_type="image/jpeg")
+        key = jobs.submit(execute, action, data)
         return JSONResponse({"id": key}, status_code=202)
 
     def job(request):
@@ -314,7 +325,7 @@ def main():
                 try:
                     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                     with opener.open(url + "/api/ping", timeout=0.5) as resp:
-                        if json.loads(resp.read(2048)) == {"app": "dji360-workbench", "root": str(root)}:
+                        if json.loads(resp.read(2048)) == {"app": "dji360-workbench", "root": str(root), "api": 4}:
                             print(url, flush=True)
                             if not args.no_browser:
                                 webbrowser.open(url)

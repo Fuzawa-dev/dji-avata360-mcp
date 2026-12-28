@@ -8,13 +8,17 @@ The agent looks at the footage, plans the camera moves and builds the timeline. 
 
 > Unofficial and not affiliated with DJI. It reads and writes DJI Studio project files, a format DJI does not document, so **a DJI Studio update may break it**.
 
-## Local editing workbench
+## Local editing workbench · 0.9.1
 
 On Windows, run [启动工作台.cmd](启动工作台.cmd) or `uv run --locked python -m dji360.workbench` from the repository root. The browser opens on loopback starting at port 8765. Add `--no-browser` to suppress launch. The MCP stdio command remains available independently.
 
 Import OSV recordings and matching LRF/SRT files together. The workbench first copies them to `footage/imports/`, skipping existing names. It scans the local `footage/` tree, including edit plans in `footage/previews/`. Keep the workspace and Studio export folder off the E and F source drives.
 
-Select up to 32 recordings for a rough cut, or regenerate camera motion on an existing timeline. Drag shots to reorder, double-click to trim, and click diamonds to edit keyframes. Space starts playback and renders an H.264 preview if needed. Ctrl+S saves a new plan under `.workbench/projects/`. Generated previews are in `.workbench/previews/`. Color, stitching and stabilization can differ from the final render.
+Select up to 32 recordings for a rough cut, or regenerate camera motion on an existing timeline. Drag shots to reorder, double-click to trim, and click diamonds to edit keyframes.
+
+- **Reframe a panorama.** Position the playhead, drag the picture to look around and scroll to zoom. The inspector also controls roll and lens distortion. Apply to write a protected keyframe or press Esc to cancel. The viewer shows the frame before transitions. Gold diamonds survive camera regeneration. Generating a new rough cut replaces the timeline.
+- **Track a fixed subject.** Select a 0.5–120 second shot, click a distinctive corner of a building, rock or tree in tracking mode, then choose center, flyby, reveal or orbit. Check coverage, gaps and warnings before accepting a partial result. Water, sky and moving subjects are poor targets. Release tracking to restore the previous keys.
+- **Review and save.** Preview one shot with its incoming and outgoing moves, or press Space to play the edit. Whole drafts reuse unchanged H.264 segments under `.workbench/segments/`. A transition edit can affect both adjacent shots. Failed joins fall back to a full render. Ctrl+S saves a new plan with tracking notes under `.workbench/projects/`. Whole drafts are in `.workbench/previews/`. Color, stitching and stabilization can differ from the final render.
 
 The export dialog can download a preview or create a separate DJI Studio project, write the timeline, export to Studio's configured directory and check the output. Keep the desktop unlocked and avoid interacting with the editor during export. Closing the browser leaves jobs running. Press Ctrl+C in the launcher window to stop the server.
 
@@ -64,7 +68,12 @@ Pass paths from `list_footage` to `suggest_edit` to get an editable timeline. Fo
   "target_seconds": 16,
   "shot_seconds": 4,
   "aspect": "9:16",
-  "transition": "cut"
+  "selection": "action",
+  "quality_filter": "balanced",
+  "match_peaks": true,
+  "camera_style": "freestyle",
+  "preset": "carve",
+  "transition": "auto"
 }
 ```
 
@@ -74,15 +83,37 @@ Choose 1–32 files, a target of 1–180 seconds and a preferred shot length of 
 - `selections` lists each timeline start, maneuver and raw score. If GPS is missing or highlights run out, `generic` shots use remaining footage. A shortfall reduces the edit length without repeating source intervals.
 - Check `skipped` for duplicates and unreadable files, and `notes` for warnings. If no files qualify, `clips` is empty.
 
+### Selection report and action peaks
+
+The workbench defaults to balanced selection, standard quality screening and peak matching. Existing MCP calls keep `selection="classic"`, `quality_filter="off"` and `match_peaks=false`. Set all three for legacy selection.
+
+| Parameter | Choices and behavior |
+| --- | --- |
+| `selection` | `balanced` varies sources and maneuvers, `action` favors turns, dives and fast low passes, `scenic` favors cruises and climbs. `classic` uses the original preferences. |
+| `quality_filter` | `balanced` or `strict` samples LRF frames, falling back to OSV for incomplete samples. It skips sustained black frames, overexposure, freezes or severe blur and looks for replacements. `off` disables sampling. |
+| `preset` | In freestyle mode choose `auto`, `carve` for banking, `dive` for a pull-up, `reveal` for an upward tilt or `rush` for a fast pass. `auto_roll` separately controls automatic rolls. |
+| `match_peaks` | Use flight telemetry to find local peaks in turning, vertical movement or speed. A rough cut tries to center each peak. Regenerating motion keeps the selected ranges and adjusts keyframe timing. Unreliable peaks leave the normal timing intact. |
+
+Click an orange marker to jump to the peak. Open the selection report to see source ranges, reasons and quality checks. You can append a rejected range and undo it. Original recordings stay untouched. If all shots are rejected the current timeline is preserved. Saving the cut also saves the report. Trimming clears the affected shot's old analysis.
+
+MCP returns the number of ranges checked in `checked`, rejects and reasons in `filtered`, and sample counts and status in `selections[].quality`. Shots with insufficient evidence are kept as `unknown`. Sampling can miss brief defects, so check the preview. `peak` is in source seconds, `peak_at` in timeline seconds and `roll_at` marks the roll cut. A single long take can roll at its peak if both sides are long enough. Multi-shot rolls still occur at cuts.
+
 ### Automatic camera moves and freestyle rolls
 
-Use `auto_camera` with the `clips` returned by `suggest_edit`, or supply just the source ranges. It replaces manual camera keys in a returned copy and preserves subject tracking, LUT settings and existing transitions. The source files and Studio projects stay untouched.
+In **自动运镜 → 花飞 → 花飞曲线**, start with Smooth (流畅), Accelerate (渐快), Decelerate (渐慢), Sprint (冲刺) or Classic (经典). Drag the two Bézier handles or use the arrow keys. Hold Shift for larger steps. Time runs horizontally and camera progress runs vertically. Steeper sections move faster.
+
+With an existing cut, **应用并更新运镜** regenerates camera moves for untracked clips while retaining trims and locked keys. One undo restores the curve and keys together. On an empty timeline, choose the curve before generating the rough cut. Saved older cuts keep their original paths.
+
+Smooth leads the turn with the view, then staggers the bank, tilt and field of view. A small dip and lift add an arc to the roll. Roll timing limits the effect of extreme handles and matches angular speed across the cut. Reframing a 360° recording changes composition, while the flight path and foreground parallax come from the original recording.
+
+Use `auto_camera` with the `clips` returned by `suggest_edit`, or supply just the source ranges. It regenerates motion in a copy, preserving keyframes marked `"locked": true`, subject tracking, LUT settings and manual transitions. The source files and Studio projects stay untouched.
 
 ```json
 {
   "clips": [{"file": "D:/footage/Coast.OSV", "in": 3.75, "out": 11.75}],
   "aspect": "9:16",
   "style": "freestyle",
+  "curve": {"x1": 0.38, "y1": 0.06, "x2": 0.62, "y2": 0.94},
   "intensity": 0.85,
   "auto_roll": true
 }
@@ -90,7 +121,11 @@ Use `auto_camera` with the `clips` returned by `suggest_edit`, or supply just th
 
 Choose `steady` for level nose tracking, `fpv` for banking based on the actual turn, or `freestyle` for stronger banks, dives, reveals and field-of-view changes. Intensity ranges from 0 to 1.
 
-In freestyle mode, `auto_roll` at intensity 0.5 or above adds at most one full rotation. It favors an energetic free cut with at least 2.5 seconds on either side. A single take of at least five seconds splits into two contiguous source ranges at its midpoint to cross DJI's ±180° roll limit. Disable `auto_roll` to keep just the banking and reframing.
+`auto_camera` and `suggest_edit` default to the cubic Bézier handles above. Keep `0 ≤ x1 ≤ x2 ≤ 1` and `0 ≤ y1 ≤ y2 ≤ 1`, or send `"curve": null` for classic timing. The curve only affects freestyle motion at positive intensity. Playback speed stays unchanged. Pass each clip's `motion_curve` through to preview and export.
+
+In freestyle mode, `auto_roll` at intensity 0.5 or above adds at most one full rotation. It favors an energetic free cut with at least 2.5 seconds on either side. A single take of at least five seconds normally splits at its midpoint into two contiguous source ranges to cross DJI's ±180° roll limit. With `match_peaks` enabled, the planner prefers the action peak if it leaves at least 2.5 seconds on both sides and the roll avoids locked keys. Disable `auto_roll` to keep just the banking and reframing.
+
+To remove an automatic roll, disable it and regenerate camera motion. Pass the returned clip metadata (`auto_roll` and `auto_split`) back to `auto_camera` so it can undo the roll and rejoin any temporary split when safe. Manual rolls and older transitions of uncertain origin are preserved.
 
 To pick and style footage in one call, give `suggest_edit` the options `"camera_style": "freestyle", "transition": "auto"`. Explicit `"transition": "roll"` applies the roll to every suitable cut. Check the half-second either side of `roll_at` using `preview_timeline`.
 
@@ -187,7 +222,7 @@ Update with `uv tool upgrade dji-avata360-mcp`, remove with `uv tool uninstall d
 | `suggest_edit` | Plan an editable rough cut with camera keyframes across several flights |
 | `auto_camera` | Reframe selected shots with steady, FPV or freestyle camera moves |
 | `track_subject` | Point out a subject once and find it through the rest of the footage |
-| `render_draft` | Render a quick draft with ffmpeg |
+| `render_draft` | Render a draft with FFmpeg. Set `clip_number` (starting at 1) to preview a single shot with its transitions, or omit it for the full timeline |
 | `dji_list_projects` | List DJI Studio projects |
 | `dji_read_project` | Read a project's timeline and keyframes (projects from older DJI Studio versions can be read, not written) |
 | `dji_new_project` | Create a project |

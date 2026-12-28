@@ -13,11 +13,12 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from . import camera, draft, gui, highlights, media, render, shots, verify
+from . import camera, draft, gui, media, planning, render, shots, verify
+from .curves import MotionCurve
 from .specs import Clip, sequence
 
 Progress = Callable[[str], None]
@@ -36,9 +37,14 @@ class _Motion(_Strict):
     camera_style: Literal["steady", "fpv", "freestyle"] = "steady"
     intensity: float = Field(0.8, ge=0, le=1)
     auto_roll: bool = True
+    preset: planning.Preset = "auto"
+    match_peaks: bool = False
+    curve: MotionCurve | None = None
 
 
 class _Settings(_Motion):
+    selection: planning.Selection = "classic"
+    quality_filter: planning.QualityFilter = "off"
     target_seconds: float = Field(30, ge=1, le=180)
     shot_seconds: float = Field(5, ge=2, le=20)
     transition: Literal["cut", "whip", "planet", "roll", "auto"] = "cut"
@@ -56,15 +62,90 @@ class _Camera(_Cut, _Motion):
     pass
 
 
+class _TrackingReport(_Strict):
+    """Review information, kept out of the render and Studio clip specifications."""
+    found_share: float = Field(ge=0, le=1)
+    lost: list[list[float]] = Field(max_length=512)
+    notes: list[str] = Field(max_length=12)
+    samples: int = Field(ge=1)
+    verified: bool
+
+
+class _Quality(_Strict):
+    status: Literal["pass", "reject", "unknown"]
+    reasons: list[str] = Field(default_factory=list, max_length=24)
+    score: float | None = Field(None, ge=0, le=1)
+    samples: int = Field(0, ge=0)
+    source: str | None = None
+
+
+class _ShotReview(_Strict):
+    type: str
+    peak: float | None = Field(None, ge=0)  # source time, independent of order
+    strength: float | None = Field(None, ge=0, le=1)
+    quality: _Quality | None = None
+    reasons: list[str] = Field(default_factory=list, max_length=24)
+    score: float | None = None
+
+
+_AssetId = Annotated[str, Field(pattern="^[a-f0-9]{32}$")]
+
+
+class _Rejection(_Strict):
+    file: _AssetId
+    in_: float = Field(alias="in", ge=0)
+    out: float = Field(gt=0)
+    reasons: list[str] = Field(max_length=24)
+    score: float | None = Field(None, ge=0, le=1)
+
+
+class _Review(_Strict):
+    """Diagnostics accompany a saved cut but never affect rendering or Studio writes."""
+    shots: list[_ShotReview | None] = Field(max_length=512)
+    sources: list[_AssetId] = Field(default_factory=list, max_length=32)
+    checked: int = Field(0, ge=0)
+    filtered: list[_Rejection] = Field(default_factory=list, max_length=2048)
+    skipped: list[str] = Field(default_factory=list, max_length=32)
+    selection: planning.Selection | None = None
+    quality_filter: planning.QualityFilter = "off"
+    target_seconds: float | None = Field(None, ge=1, le=180)
+
+    def public(self, clips: list[Clip]) -> dict:
+        if len(self.shots) != len(clips) or any(r.out <= r.in_ for r in self.filtered):
+            raise ValueError("选片报告与时间线不匹配")
+        for clip, shot in zip(clips, self.shots):
+            if shot and shot.peak is not None and not clip.in_ - .001 <= shot.peak <= clip.out + .001:
+                raise ValueError("动作峰值不在片段内")
+        return self.model_dump(by_alias=True, exclude_none=True)
+
+
 class _Save(_Cut):
     name: str = Field(min_length=1, max_length=100)
     video: str | None = None
     settings: _Settings | None = None
+    reports: list[_TrackingReport | None] | None = Field(None, max_length=512)
+    review: _Review | None = None
+
+
+def _reports(clips: list[Clip], reports: list[_TrackingReport | None] | None) -> dict:
+    if not reports:
+        return {}
+    if len(reports) != len(clips):
+        raise ValueError("跟踪报告和片段数量不匹配")
+    for clip, report in zip(clips, reports):
+        if report and (not clip.follow or any(len(pair) != 2 or not 0 <= pair[0] <= pair[1] <= clip.length + .001
+                                             for pair in report.lost)):
+            raise ValueError("跟踪报告与片段不匹配")
+    return {"reports": [report.model_dump() if report else None for report in reports]}
 
 
 class _Render(_Cut):
     long_side: Literal[960, 1280, 1920] = 960
     use_proxy: bool = True
+
+
+class _PreviewClip(_Render):
+    index: int = Field(ge=0)
 
 
 class _Studio(_Cut):
@@ -130,6 +211,11 @@ def _source(path: Path) -> Path:
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("素材的代理或字幕文件无效")
     return path
+
+
+def _file_state(path: Path) -> tuple:
+    files = (str(path), media.sidecar(str(path), ".LRF"), media.sidecar(str(path), ".SRT"))
+    return tuple(media.file_stamp(file) if file else None for file in files)
 
 
 def _describe(item: tuple[str, Path]) -> dict:
@@ -211,22 +297,24 @@ class Engine:
                 raise ValueError(f"第 {index} 段的跟踪点超出素材时长")
             clips.append(clip.model_copy(update={"file": info.path, "out": min(clip.out, info.duration)}))
         for index, (left, right) in enumerate(zip(clips, clips[1:]), 1):
-            if left.transition != "cut":
+            if left.transition != "cut" and not (isinstance(cut, _Camera) and left.has_auto_roll):
                 required = 2 * (left.transition_seconds or shots.TRANSITIONS[left.transition])
                 if min(left.length, right.length) < required:
                     raise ValueError(f"第 {index} 个转场两侧的片段都需要至少 {required:g} 秒")
         return clips
 
-    def _signature(self, cut: _Cut, *, preview_time: int | None = None) -> str:
-        stamps = []
-        for source in sorted({c.file for c in cut.clips}):
-            path = self.path_for(source)
-            for file in (str(path), media.sidecar(str(path), ".LRF"), media.sidecar(str(path), ".SRT")):
-                stamps.append(media.file_stamp(file)[1:] if file else None)
+    def _state(self, cut: _Cut) -> dict[str, tuple]:
+        return {key: _file_state(self.path_for(key)) for key in sorted({c.file for c in cut.clips})}
+
+    def _signature(self, cut: _Cut, *, preview_time: int | None = None, state: dict | None = None) -> str:
+        # Keep the original ordering and omit absolute paths for saved projects.
+        stamps = [s[1:] if s else None for group in (state or self._state(cut)).values() for s in group]
         if preview_time is not None and any(s and s[1] > preview_time for s in stamps):
             raise ValueError("素材已更新，原预览已过期")
         # Browser JSON round trips materialize omitted defaults (including int/float zeros).
-        clips = [c.model_dump(by_alias=True, exclude_defaults=True) for c in cut.clips]
+        editing = {"auto_roll": True, "auto_split": True, "tracking_backup": True,
+                   "keyframes": {"__all__": {"locked"}}}
+        clips = [c.model_dump(by_alias=True, exclude_defaults=True, exclude=editing) for c in cut.clips]
         return _digest([cut.aspect, clips, stamps])
 
     @staticmethod
@@ -288,10 +376,24 @@ class Engine:
                     raise ValueError("剪辑片段缺少素材")
                 item["file"] = known[Path(item["file"])]
         cut = _Cut.model_validate(dict(aspect=data.get("aspect", "16:9"), clips=data["clips"]), strict=True)
+        if path.is_relative_to(self.previews) and "settings" not in data:
+            camera.mark_legacy_roll(cut.clips, data)
         self._materialize(cut)
         name = data.get("name")
+        extra = {}
+        if path.is_relative_to(self.saved) and isinstance(data.get("review"), dict):
+            try:
+                extra["review"] = _Review.model_validate(data["review"]).public(cut.clips)
+            except ValueError:
+                pass  # Read the cut even when optional analysis is damaged.
+        if path.is_relative_to(self.saved) and isinstance(data.get("reports"), list):
+            try:
+                extra.update(_reports(cut.clips, [_TrackingReport.model_validate(r) if r is not None else None
+                                                   for r in data["reports"]]))
+            except ValueError:
+                pass  # A damaged optional report must not make the timeline unreadable.
         return dict(id=key, name=name if isinstance(name, str) and name.strip() else path.stem, settings=_settings(data),
-                    video=self._preview(path, data, cut), **_public(cut.clips, cut.aspect))
+                    video=self._preview(path, data, cut), **_public(cut.clips, cut.aspect), **extra)
 
     def projects(self) -> list[dict]:
         results = []
@@ -317,6 +419,9 @@ class Engine:
         if not cut.name.strip():
             raise ValueError("请填写方案名称")
         data = dict(name=cut.name.strip(), **_public(cut.clips, cut.aspect))
+        data.update(_reports(cut.clips, cut.reports))
+        if cut.review is not None:
+            data["review"] = cut.review.public(cut.clips)
         if cut.settings is not None:
             data["settings"] = cut.settings.model_dump(exclude_unset=True)
         if cut.video and cut.video in self._videos:
@@ -336,53 +441,55 @@ class Engine:
         return self._read(_digest(path.relative_to(self.root).as_posix()), path)
 
     def _motion(self, options: _Suggest | _Camera, progress: Progress) -> dict:
-        notes, skipped, selections = [], [], None
-        roll = options.auto_roll
+        review = {}
         if isinstance(options, _Suggest):
             progress(f"正在分析 {len(options.files)} 份素材的飞行轨迹和精彩片段")
             files = [str(self.path_for(key)) for key in options.files]
-            auto = options.transition == "auto"
-            rough = highlights.suggest(files, options.target_seconds, options.shot_seconds, options.aspect,
-                                       "cut" if auto else options.transition)
-            notes.extend(rough["notes"])
-            skipped = [Path(s["file"]).name for s in rough["skipped"]]
-            if not rough["clips"]:
-                raise ValueError("没有可用片段，请检查素材的录制时长和飞行数据")
-            clips = [Clip.model_validate(c) for c in rough["clips"]]
-            selections = rough["selections"]
-            roll = auto and roll
+            motion = planning.suggest(files, progress=progress, curve=options.curve,
+                                      **options.model_dump(exclude={"files", "curve"}))
+            review = dict(sources=options.files, selection=options.selection, quality_filter=options.quality_filter,
+                          target_seconds=options.target_seconds, checked=motion["checked"],
+                          skipped=[Path(s["file"]).name for s in motion["skipped"]])
         else:
             clips = self._materialize(options)
-        progress(f"正在为 {len(clips)} 个片段规划运镜")
-        motion = camera.plan(clips, options.aspect, options.camera_style, options.intensity, roll,
-                             selections=selections)
+            progress(f"正在为 {len(clips)} 个片段规划运镜")
+            motion = camera.plan(clips, options.aspect, options.camera_style, options.intensity, options.auto_roll,
+                                 preset=options.preset, match_peaks=options.match_peaks, curve=options.curve)
         registered = {path: key for key, path in self._assets.items()}
         public = [Clip.model_validate({**c, "file": registered[Path(c["file"])]}) for c in motion["clips"]]
-        if skipped:
-            notes.append("已跳过重复或无法分析的素材，" + "、".join(skipped))
-        return dict(**_public(public, options.aspect), moves=motion["moves"], skipped=skipped,
-                    notes=notes + motion["notes"], style=options.camera_style, intensity=options.intensity)
+        rows = [{k: v for k, v in row.items() if k in _ShotReview.model_fields}
+                for row in motion.get("selections", motion["moves"])]
+        filtered = [{**item, "file": registered[Path(item["file"])]} for item in motion.get("filtered", [])]
+        report = _Review(**review, shots=rows, filtered=filtered).public(public)
+        return dict(**_public(public, options.aspect), moves=motion["moves"], skipped=report["skipped"],
+                    review=report, notes=motion["notes"], style=options.camera_style, intensity=options.intensity)
 
     def _render(self, cut: _Render, clips: list[Clip], progress: Progress) -> dict:
+        from . import preview_cache
+
+        index = cut.index if isinstance(cut, _PreviewClip) else None
+        if index is not None and index >= len(clips):
+            raise ValueError("参数 index 超出片段范围")
         progress("正在计算运镜、跟踪与转场")
-        signature = self._signature(cut)
+        state = self._state(cut)
+        signature = self._signature(cut, state=state)
+        # Plan the entire sequence even for a single clip. Both neighbouring
+        # transitions and the source's shared colour grade can affect its pixels.
         plan, notes = sequence(clips, cut.aspect)
         sources = [render.RenderClip(p.clip.file, p.clip.in_, p.clip.out, p.keyframes, p.clip.dlogm_lut)
                    for p in plan]
         if any(not c.stabilize or not c.horizon_correct for c in clips):
             notes.append("草样固定采用陀螺仪校平，关闭防抖或地平线修正的效果请在 DJI Studio 中查看。")
-        _local(self.renders).mkdir(parents=True, exist_ok=True)
-        output = self.renders / f"{uuid.uuid4().hex}.mp4"
-        progress(f"正在渲染 {len(clips)} 段 H.264 草样，长边 {cut.long_side} 像素")
-        result = render.render(sources, str(output), cut.aspect, cut.long_side, use_proxy=cut.use_proxy)
+        output = None if index is not None else self.renders / f"{uuid.uuid4().hex}.mp4"
+        result = preview_cache.build(sources, [state[c.file] for c in cut.clips], self.work / "segments", output,
+                                     aspect=cut.aspect, long_side=cut.long_side, use_proxy=cut.use_proxy,
+                                     index=index, notes=notes, progress=progress)
         if signature != self._signature(cut):
             raise RuntimeError("渲染期间素材发生变化，请重新渲染")
-        progress("正在检查草样时长与画幅")
-        report = verify.check(str(output), result["duration"], result["size"])
-        if not report["ok"] or report.get("codec") != "h264":
-            raise RuntimeError("草样验证失败，" + ("；".join(report["errors"]) or "未检测到 H.264 视频"))
-        return dict(video=self._register(output, signature), path=str(output), notes=notes,
-                    **{k: result[k] for k in ("duration", "size", "fps", "encoder", "frames", "seconds_taken")})
+        if index is not None:
+            signature = _digest(["preview_clip", signature, index])
+            result["index"] = index
+        return dict(video=self._register(Path(result["path"]), signature), notes=notes, **result)
 
     @staticmethod
     def _studio_folder() -> Path:
@@ -410,10 +517,16 @@ class Engine:
             c = p.clip
             keys = [dict(t=k.t, ease=k.ease, **k.view.as_dict()) for k in p.keyframes]
             specs.append(draft.ClipSpec(c.file, c.in_, c.out, keys, c.stabilize, c.horizon_correct, c.dlogm_lut))
-        name = f"Avata-{time.strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-        progress(f"正在创建独立的 DJI Studio 工程 {name}")
+        # Studio elides the middle of long card labels, especially after appending
+        # the duplicate suffix on the next export. Keep the project label short,
+        # and the more descriptive timestamp on the actual video file.
+        date, clock = time.strftime("%m%d-%H%M%S").split("-")
+        suffix = uuid.uuid4().hex[:6]
+        project_name = f"AV{date}-{suffix}"
+        name = f"Avata-{date}-{clock}-{suffix}"
+        progress(f"正在创建独立的 DJI Studio 工程 {project_name}")
         with gui.studio() as st:
-            pid = gui.new_project(st, name, ratio=cut.aspect)
+            pid = gui.new_project(st, project_name, ratio=cut.aspect)
         progress(f"正在对新工程 {pid} 试写并检查时间线")
         snapshot = draft.load_for_write(pid)
         # write_timeline mutates its in-memory snapshot, even in dry-run mode.
@@ -451,12 +564,14 @@ class Engine:
             raise RuntimeError(f"导出期间素材发生变化，请检查工程 {pid} 的成片")
         if result.get("warning"):
             notes.append(result["warning"])
-        return dict(path=str(output), name=name, project_id=pid, duration=report["duration"], size=report["size"],
+        return dict(path=str(output), name=name, project_id=pid, project_name=project_name,
+                    duration=report["duration"], size=report["size"],
                     fps=report["fps"], verification=report, notes=notes,
                     video=self._register(output, signature))
 
     def run(self, action: str, payload: dict, progress: Progress) -> dict:
-        models = {"suggest": _Suggest, "camera": _Camera, "save": _Save, "render": _Render, "studio": _Studio}
+        models = {"suggest": _Suggest, "camera": _Camera, "save": _Save, "render": _Render,
+                  "preview_clip": _PreviewClip, "studio": _Studio}
         if not isinstance(action, str) or action not in models:
             raise ValueError("未知工作台操作")
         try:

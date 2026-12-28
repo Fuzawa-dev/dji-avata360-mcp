@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import math
 import struct
+import subprocess
 from dataclasses import replace
 from functools import lru_cache
 
@@ -171,6 +172,19 @@ def attitude_series(path: str) -> dict:
     packet has those of the skipped frame before it as well.
     """
     src = media.sidecar(path, ".LRF") if path.lower().endswith(".osv") else None
+    if src:
+        try:
+            series = _read_series(path, src)
+            if len(series["cam"]):
+                return series
+        except (RuntimeError, ValueError, IndexError, OSError, struct.error, subprocess.SubprocessError):
+            # A playable proxy can be missing the DJI data stream. The original
+            # has its own time base and must be read without proxy lag.
+            pass
+    return _read_series(path, None)
+
+
+def _read_series(path: str, src: str | None) -> dict:
     times, pkts = _packets(src or path)
     lag = _proxy_lag(pkts[0], path) if src and pkts else 0.0
     frame = float(np.median(np.diff(times[:200]))) if len(times) > 1 else 1 / 30

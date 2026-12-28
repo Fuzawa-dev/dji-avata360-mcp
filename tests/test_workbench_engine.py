@@ -36,6 +36,23 @@ def edit(engine):
                                        "keyframes": [{"t": 0, "pitch": -30}], "smooth": True}]}
 
 
+def test_review_notes_and_protected_keys_survive_saving_a_followed_clip(engine):
+    payload = edit(engine)
+    clip = payload["clips"][0]
+    clip["tracking_backup"] = clip.pop("keyframes")
+    clip["tracking_backup"][0]["locked"] = True
+    clip["follow"] = {"sightings": [{"t": t, "yaw": 3, "pitch": 0} for t in (1, 4, 7)]}
+    report = dict(found_share=.78, notes=["请检查跟踪点"], lost=[[1.0, 2.3]], samples=21, verified=False)
+    saved = engine.run("save", dict(**payload, reports=[report], name="主体"), print)
+    loaded = wb.Engine(engine.root).load(saved["id"])
+    assert loaded["reports"] == [report]
+    assert loaded["clips"][0]["tracking_backup"][0]["locked"] is True
+    for invalid in ([report, None], [{**report, "lost": [[2, 10]]}], [{**report, "found_share": 2}]):
+        with pytest.raises(ValueError):
+            engine.run("save", dict(**payload, reports=invalid, name="主体"), print)
+    assert len(list(engine.saved.glob("*.json"))) == 1
+
+
 def test_recursive_library_bad_files_and_refresh(engine):
     item, = engine.library()
     assert item["name"] == "clip.OSV" and item["proxy"] and not item["error"]
@@ -167,13 +184,14 @@ def test_no_arbitrary_source_or_impossible_range(engine):
 def test_suggest_returns_editable_ids_and_honors_roll(engine, monkeypatch, auto_roll, transition, count):
     key = engine.library()[0]["id"]
 
-    def suggest(files, target, shot, aspect, effect):
+    def suggest(files, target, shot, aspect, effect, **options):
         assert files == [str(engine.path_for(key))] and effect == "cut"
+        assert options["progress"] is print
         return dict(clips=[{"file": files[0], "in": 1, "out": 7,
                             "keyframes": [dict(t=t, yaw=t, pitch=-12, fov=60) for t in (0, 3, 6)]}],
-                    selections=[{"type": "generic"}], notes=[], skipped=[])
+                    selections=[{"type": "generic"}], notes=[], skipped=[], checked=0, filtered=[])
 
-    monkeypatch.setattr(wb.highlights, "suggest", suggest)
+    monkeypatch.setattr(wb.planning.highlights, "suggest", suggest)
     plan = engine.run("suggest", dict(files=[key], camera_style="freestyle", transition=transition,
                                       auto_roll=auto_roll), print)
     assert plan["duration"] == 6 and len(plan["clips"]) == count
@@ -234,7 +252,8 @@ def test_studio_is_independent_and_checked(engine, monkeypatch, fail):
     monkeypatch.setattr(wb.gui, "export_folder", lambda: folder)
     monkeypatch.setattr(wb.draft, "_db_rows", lambda sql: [])
     monkeypatch.setattr(wb.gui, "studio", lambda: nullcontext("window"))
-    monkeypatch.setattr(wb.gui, "new_project", lambda st, name, ratio: 42)
+    labels = []
+    monkeypatch.setattr(wb.gui, "new_project", lambda st, name, ratio: labels.append(name) or 42)
     monkeypatch.setattr(wb.draft, "load_for_write", lambda pid: (Path("draft.json"), {}))
 
     def write(pid, specs, aspect, fps, *, dry_run=False, snapshot):
@@ -273,5 +292,8 @@ def test_studio_is_independent_and_checked(engine, monkeypatch, fail):
     else:
         result = engine.run("studio", cut, print)
         assert result["path"] == str(output[0]) and engine.video_path(result["video"]) == output[0]
+        assert labels == [result["project_name"]] and len(labels[0]) <= 13
+        assert result["name"] == output[0].stem and result["name"].startswith("Avata-")
+        assert labels[0].split("-")[-1] == result["name"].split("-")[-1]
     expected = ["preflight", "write", "readback", "export", "verify"]
     assert events == (expected[:1] if fail == "preflight" else expected)

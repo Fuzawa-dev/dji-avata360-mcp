@@ -225,9 +225,48 @@ async def test_add_key_interpolates_before_transitions_and_rejects_outside_clip(
             "keyframes": [{"t": 0, "yaw": 170}, {"t": 4, "yaw": -170}]}
     key = await web.request("/api/key", {"clip": clip, "time": 2}, headers=web.auth)
     assert key.data["t"] == 2 and abs(key.data["yaw"]) == pytest.approx(180)
-    assert key.data["roll"] == 0
+    assert key.data["roll"] == 0 and key.data["locked"] is True
+    sampled = await web.request("/api/view", {"clip": clip, "time": 2, "aspect": "9:16"}, headers=web.auth)
+    assert sampled.data == {**key.data, "locked": False}
     await web.request("/api/key", {"clip": clip, "time": 9}, headers=web.auth, status=400)
     await web.request("/api/key", {"clip": {**clip, "file": "other"}, "time": 2}, headers=web.auth, status=404)
+
+
+@pytest.mark.anyio
+async def test_viewer_assets_and_jobs_use_the_authenticated_workbench(web, monkeypatch):
+    from dji360 import workbench_tracking
+
+    assert (await web.request("/api/ping")).data["api"] == 4
+    for item in ("framing.js", "viewer.js", "review.js", "curves.js", "curves.css"):
+        assert (await web.request("/web/" + item)).data
+    for action in ("panorama", "track", "preview_clip", "view"):
+        await web.request("/api/" + action, {}, status=403)
+    frame = {"clip": {"file": "flight", "in": 1, "out": 3}, "time": 1}
+    image = Mock(return_value=b"panorama")
+    monkeypatch.setattr(workbench_tracking, "panorama", image)
+    pano = await web.request("/api/panorama", frame, headers=web.auth)
+    assert pano.data == b"panorama" and pano.headers["content-type"] == "image/jpeg"
+    image.assert_called_once_with(web.engine, frame)
+
+    async def submit(action, payload):
+        response = await web.request("/api/" + action, payload, headers=web.auth, status=202)
+        async with asyncio.timeout(5):
+            while True:
+                job = (await web.request("/api/jobs/" + response.data["id"])).data
+                if job["status"] != "running":
+                    assert job["action"] == action and job["status"] == "done"
+                    return job["result"]
+                await asyncio.sleep(.01)
+
+    point = dict(**frame, yaw=10, pitch=-4)
+    tracker = Mock(return_value={"samples": 9})
+    monkeypatch.setattr(workbench_tracking, "track_point", tracker)
+    assert await submit("track", point) == {"samples": 9}
+    assert tracker.call_args.args[:2] == (web.engine, point)
+    web.engine.run.assert_not_called()
+    single = {"clips": [frame["clip"]], "index": 0}
+    await submit("preview_clip", single)
+    assert web.engine.run.call_args.args[:2] == ("preview_clip", single)
 
 
 def test_export_jobs_never_stats_unrelated_outputs(monkeypatch, tmp_path):

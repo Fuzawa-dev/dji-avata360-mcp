@@ -1,7 +1,10 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
-from dji360 import projection as P, shots
+from dji360 import media, projection as P, shots
+from dji360.specs import Clip, Keyframe, sequence
 
 
 @pytest.mark.parametrize("fov,dist,ratio", [(60, 1.0, 16 / 9), (60, 0.0, 9 / 16), (90, 0.5, 16 / 9), (40, 1.0, 1.0)])
@@ -77,6 +80,27 @@ def test_transition_needs_room():
         shots.join(path(), 1.0, path(), 4.0, "planet")
     with pytest.raises(ValueError):
         shots.join(path(), 4.0, path(), 4.0, "spin")
+
+
+@pytest.mark.parametrize("kind", ["whip", "planet", "roll"])
+def test_join_keeps_off_grid_keys_outside_the_effect_on_both_sides(kind, monkeypatch):
+    monkeypatch.setattr(media, "require_osv", lambda _: SimpleNamespace(duration=10))
+    turn = Keyframe(t=1.450001, yaw=95.123456, pitch=-12.345678, roll=3.12345,
+                    fov=91.234567, distortion=0.234567, locked=True)
+    reset = Keyframe(t=1.450002, yaw=0, locked=True)
+    clips = [Clip(file="x.OSV", in_=0, out=3, smooth=True,
+                  keyframes=[{"t": 0}, turn, reset, {"t": 3}], transition=effect)
+             for effect in (kind, kind, "cut")]
+    plan, notes = sequence(clips)
+    assert not notes
+    for shot in plan:  # The middle shot goes through join twice.
+        times = [k.t for k in shot.keyframes]
+        assert times == sorted(set(times))
+        for key in (turn, reset):
+            assert key.t in times
+            assert P.view_at(shot.keyframes, key.t) == key.view()
+    assert P.view_at(plan[0].keyframes, 3) != P.View()
+    assert P.view_at(plan[1].keyframes, 0) != P.View()
 
 
 def test_comfort_warns_only_above_the_limit():

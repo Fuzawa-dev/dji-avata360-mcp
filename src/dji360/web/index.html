@@ -4,11 +4,16 @@
   <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>AVATA 360 · 全景剪辑工作台</title>
   <link rel="icon" href="/web/mark.svg"><link rel="stylesheet" href="/web/app.css">
+  <link rel="stylesheet" href="/web/curves.css">
+  <script src="/web/viewer.js" defer></script>
+  <script src="/web/framing.js" defer></script>
+  <script src="/web/review.js" defer></script>
+  <script src="/web/curves.js" defer></script>
   <script src="/web/app.js" defer></script>
 </head>
 <body>
 <header>
-  <div class="brand"><img src="/web/mark.svg" alt=""><strong>AVATA <b>360</b></strong><span>剪辑工作台</span></div>
+  <div class="brand"><img src="/web/mark.svg" alt=""><strong>AVATA <b>360</b></strong><span>剪辑工作台 <small>0.9.1</small></span></div>
   <button id="project" class="quiet" title="打开剪辑方案"><i data-i="folder"></i><span id="projectName">载入中</span><i data-i="down"></i></button>
   <div class="toolbar">
     <button class="quiet" id="studioStatus" title="查看 DJI Studio 状态"><span class="dot"></span><span>DJI Studio</span></button>
@@ -31,17 +36,26 @@
     <div id="bin"><div class="empty"><i class="spinner"></i>读取本地素材</div></div>
   </aside>
   <section id="monitor">
-    <div class="heading"><h2>预览</h2><span class="badge" id="format">16:9</span><span class="fill"></span>
-      <button id="preview" class="quiet small" title="重新渲染可播放的本地预览"><i data-i="render"></i><span>渲染预览</span></button>
+    <div class="heading">
+      <span class="badge" id="format">16:9</span>
+      <button id="reframe" class="quiet small" title="拖动取景，滚轮缩放"><i data-i="globe"></i>全景取景</button>
+      <button id="track" class="quiet small" title="点选画面中的固定主体"><i data-i="target"></i>主体跟踪</button>
+      <span class="fill"></span>
+      <button id="playClip" class="quiet small" title="仅预览当前片段，包含相邻转场"><i data-i="segment"></i><span>单段预览</span></button>
+      <button id="preview" class="quiet small" title="只渲染改动的片段，再合成为全片"><i data-i="render"></i><span>整片预览</span></button>
       <button id="quality" class="icon" title="预览画质"><i data-i="settings"></i></button></div>
     <div id="screen">
       <video id="video" playsinline muted preload="metadata" hidden></video>
       <img id="still" alt="当前运镜预览" hidden>
       <div id="blank" class="empty"><i data-i="film"></i><span>选择素材，生成你的时间线</span></div>
       <div id="stale" hidden><i data-i="image"></i>单帧预览</div>
+      <div id="sphere" hidden>
+        <div id="gridLines"></div><div id="centre"></div>
+        <div id="targetMark" hidden></div>
+      </div>
       <div id="loader" hidden><i class="spinner"></i></div>
     </div>
-    <div class="transport">
+    <div class="transport" id="playbar">
       <div class="time"><span id="position">00:00:00</span><span>/</span><span id="duration">00:00:00</span></div>
       <div class="controls">
         <button class="icon" id="prev" title="上一片段"><i data-i="prev"></i></button>
@@ -53,8 +67,28 @@
         <button class="icon" id="fullscreen" title="全屏预览"><i data-i="expand"></i></button>
       </div>
     </div>
+    <div class="transport" id="viewbar" hidden>
+      <button id="cancelView" class="quiet" title="取消本次取景 Esc">取消</button>
+      <div id="viewReadout"></div>
+      <button id="applyView" class="primary">写入关键帧</button>
+    </div>
   </section>
   <aside id="inspector">
+    <div id="viewInspector" hidden>
+      <div class="heading"><h2 id="viewTitle">全景取景</h2><span class="fill"></span><button class="quiet small" id="resetView"><i data-i="undo"></i>重置</button></div>
+      <div class="fields">
+        <div class="viewSource"><span id="viewSource"></span><span id="viewTime"></span></div>
+        <div id="trackFields" hidden>
+          <label class="row">运镜方式<select id="trackStyle">
+            <option value="center">居中跟随</option><option value="flyby">掠过回望</option><option value="reveal">逐渐揭示</option><option value="orbit">环绕构图</option>
+          </select></label>
+          <p class="muted" id="picked" aria-live="polite"></p>
+        </div>
+        <div id="viewSliders"></div>
+        <label class="row">构图辅助线<input type="checkbox" id="guides" role="switch" checked></label>
+        <p class="muted" id="viewHelp"></p>
+      </div>
+    </div>
     <nav><button data-tab="automatic" class="on">智能剪辑</button><button data-tab="single">片段调整</button><button data-tab="keys">关键帧</button></nav>
     <div id="automatic" class="pane">
       <div class="fields">
@@ -68,6 +102,15 @@
           <label>目标时长<div class="number"><input id="target" type="number" min="1" max="180" value="30" step="1">秒</div></label>
           <label>单段时长<div class="number"><input id="shot" type="number" min="2" max="20" value="5" step="0.5">秒</div></label>
         </div>
+        <div class="pair preferences">
+          <label>智能选片<select id="selection" title="生成粗剪时按所选策略挑选不同的飞行片段">
+            <option value="balanced">均衡</option><option value="action">动作优先</option>
+            <option value="scenic">风光优先</option><option value="classic">经典</option>
+          </select></label>
+          <label>废片过滤<select id="qualityFilter" title="抽查候选画面，跳过黑屏、过曝、冻结和严重模糊的片段。原片不变。">
+            <option value="balanced">标准</option><option value="strict">严格</option><option value="off">关闭</option>
+          </select></label>
+        </div>
         <div class="rule"></div>
         <div class="group"><h3>自动运镜</h3>
           <div class="seg styles" id="styles">
@@ -77,8 +120,19 @@
           </div>
         </div>
         <label id="powerLabel">运镜强度<output id="power"></output><input type="range" id="intensity" min="0" max="100" value="80"></label>
-        <div class="row"><label for="transition">转场方式</label><select id="transition"><option value="auto">自动</option><option value="cut">硬切</option><option value="whip">甩镜</option><option value="planet">小行星</option><option value="roll">翻滚</option></select></div>
-        <label class="row" id="rollLine" hidden title="花飞强度达到 50% 后，在合适的切点自动安排一次翻滚">自动 360° 翻滚<input type="checkbox" role="switch" id="autoRoll" checked></label>
+        <div class="pair preferences" id="motionOptions">
+          <label id="presetLine" hidden>花飞预设<select id="preset">
+            <option value="auto">自适应</option><option value="carve">弯道压倾</option>
+            <option value="dive">俯冲拉起</option><option value="reveal">上扬揭示</option>
+            <option value="rush">贴地冲刺</option>
+          </select></label>
+          <label>转场方式<select id="transition"><option value="auto">自动</option><option value="cut">硬切</option><option value="whip">甩镜</option><option value="planet">小行星</option><option value="roll">翻滚</option></select></label>
+        </div>
+        <button id="curveEdit" hidden>花飞曲线</button>
+        <div class="pair switches">
+          <label class="row" title="根据飞行数据定位转弯、升降和冲刺的动作峰值，在可用范围内调整选段和运镜时机">匹配动作峰值<input type="checkbox" role="switch" id="matchPeaks" checked></label>
+          <label class="row" id="rollLine" hidden title="花飞强度达到 50% 后，在合适的切点自动安排一次 360° 翻滚">自动翻滚<input type="checkbox" role="switch" id="autoRoll" checked></label>
+        </div>
       </div>
       <div class="actions">
         <button id="camera" title="保留现有选段和显式转场，重新计算运镜"><i data-i="camera"></i>仅更新运镜</button>
@@ -88,6 +142,11 @@
     <div id="single" class="pane" hidden>
       <div class="fields">
         <div class="group"><h3 id="clipName"></h3><div id="clipMeta"></div></div>
+        <button id="shotInfo" hidden></button>
+        <div id="trackingState" hidden>
+          <div class="row"><span>正在跟踪固定主体</span><button id="releaseTrack" class="small">解除跟踪</button></div>
+          <p id="trackInfo" class="muted"></p>
+        </div>
         <div class="pair">
           <label>入点<div class="number"><input type="number" id="in" min="0" step=".01">秒</div></label>
           <label>出点<div class="number"><input type="number" id="out" min=".01" step=".01">秒</div></label>
@@ -103,6 +162,7 @@
     <div id="keys" class="pane" hidden>
       <div class="fields">
         <div class="row"><label for="keySelect" id="keyTitle">关键帧</label><select id="keySelect"></select></div>
+        <label id="keyLockLine" class="row"><span><i data-i="lock"></i>保护此关键帧</span><input id="keyLock" type="checkbox" role="switch"></label>
         <div id="angles"></div>
         <p class="muted" id="keyHelp"></p>
       </div>
@@ -116,6 +176,7 @@
 <section id="timeline">
   <div class="heading">
     <h2>时间线</h2><span class="detail" id="summary"></span>
+    <button id="review" class="small quiet" title="查看选片依据、动作峰值和过滤结果"><i data-i="list"></i><span>选片报告</span></button>
     <span class="divide"></span>
     <button class="icon" id="undo" title="撤销 Ctrl+Z"><i data-i="undo"></i></button>
     <button class="icon" id="redo" title="重做 Ctrl+Shift+Z"><i data-i="redo"></i></button>

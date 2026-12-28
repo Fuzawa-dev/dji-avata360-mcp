@@ -53,6 +53,15 @@ def test_linear_keyframes_reproduce_the_path():
     assert np.abs(back - yaw).max() < 0.06
 
 
+def test_anchor_replaces_a_sample_that_rounds_to_the_same_time():
+    # Python's timestamp rounding and NumPy's nearest-even rounding disagree at 0.10005.
+    anchor = P.Keyframe(0.1001, P.View(yaw=-30))
+    path = P.linear_keyframes([0, 0.10005, 1], [0, 90, 0], [0] * 3, [0] * 3, [60] * 3, [1] * 3,
+                              anchors=[anchor])
+    assert [k.t for k in path] == [0, anchor.t, 1]
+    assert P.view_at(path, anchor.t) == anchor.view
+
+
 def test_glide_does_not_overshoot():
     x = np.array([0.0, 1, 2, 3])
     y = np.array([0.0, 10, 10, 30])
